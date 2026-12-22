@@ -1,5 +1,7 @@
 # bedrock-smart-bot
 
+![Verified](https://img.shields.io/badge/Verified-%E2%9C%85-2ea44f)
+
 Multi-bot Minecraft Bedrock client. Discord se full control, RakNet + NetherNet smart switch.
 Node **24+** chahiye (`bedrock-protocol` 3.61), install ke time `git` bhi (prismarine-xbox-services GitHub se aata hai).
 

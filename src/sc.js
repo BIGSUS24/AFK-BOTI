@@ -384,16 +384,29 @@ function rayVoxels(eye, yaw, pitch, maxDist = REACH_LOOK) {
   return out;
 }
 
-/** Ek block ka response: update_block usi block pe, sound ~1.5 block ke andar, ya container khulna. Pehla event aate hi resolve (80ms burst ke baad). */
+/** Face id -> us side wale padosi block ka offset (ray usi side se andar aayi = pichla voxel = hawa). */
+const FACE_NORMAL = { 0: [0, -1, 0], 1: [0, 1, 0], 2: [0, 0, -1], 3: [0, 0, 1], 4: [-1, 0, 0], 5: [1, 0, 0] };
+
+/**
+ * Ek block ka response: update_block usi block pe, sound ~1.5 block ke andar, ya container khulna. Pehla event aate hi resolve (80ms burst ke baad).
+ * `id` = us block ki runtime id (layer 0), `nbId` = pichle voxel ki id - server hawa pe bhi resync bhejta hai, to sirf "block update aaya" kaafi nahi.
+ */
 function awaitResponse(bot, v, ms) {
   const c = bot.client;
   const out = { block: 0, sound: 0, gui: null };
+  const nn = FACE_NORMAL[v.face] || [0, 0, 0];
+  const nb = { x: v.x + nn[0], y: v.y + nn[1], z: v.z + nn[2] };
   if (!c?.on) return { promise: Promise.resolve(null), stop() {} };
   const near = (p, r) => p && Math.abs(Number(p.x) - (v.x + 0.5)) <= r && Math.abs(Number(p.y) - (v.y + 0.5)) <= r && Math.abs(Number(p.z) - (v.z + 0.5)) <= r;
   let timer; let burst = null; let settle;
   const stop = () => { clearTimeout(timer); clearTimeout(burst); c.removeListener('update_block', onBlock); c.removeListener('level_sound_event', onSound); bot.removeListener('containerOpen', onGui); };
   const hit = () => { if (burst) return; clearTimeout(timer); burst = setTimeout(() => { stop(); settle(out); }, 80); };
-  const onBlock = (p) => { if (near(p?.position, 0.6)) { out.block++; hit(); } };
+  const onBlock = (p) => {
+    const q = p?.position; if (!q) return;
+    const layer0 = !Number(p.layer || 0);
+    if (near(q, 0.6)) { out.block++; if (layer0) out.id = p.block_runtime_id; hit(); }
+    else if (layer0 && Number(q.x) === nb.x && Number(q.y) === nb.y && Number(q.z) === nb.z) out.nbId = p.block_runtime_id;
+  };
   const onSound = (p) => { if (near(p?.position, 1.6)) { out.sound++; hit(); } };
   const onGui = (oc) => { out.gui = String(oc?.windowType ?? 'container'); hit(); };
   const promise = new Promise((resolve) => { settle = resolve; timer = setTimeout(() => { stop(); resolve(null); }, ms); });
@@ -420,14 +433,22 @@ async function runLookClick(bot) {
     gui.warmUseItem(bot);
     if (hand !== held) { await bot.selectHotbarSlot(hand); swapped = true; await sleep(200); }
     sendLook(bot);
+    // Server khali hawa pe click par bhi "block update" (resync) bhejta hai - isliye wo asli block ka saboot nahi.
+    // Hawa ki id = pehle voxel ke padosi (bot ke sir wali jagah) ki id; use alag id wala block "asli block" hai.
+    let air = null; let airOnly = 0;
     for (let n = 0; n < vox.length; n++) {
       const v = vox[n];
       const w = awaitResponse(bot, v, PROBE_MS);
       try { gui.sendUseItemOnBlock(bot, { pos: { x: v.x, y: v.y, z: v.z }, face: v.face, clickPos: v.click, eye }); } catch (e) { w.stop(); throw e; }
       const fb = await w.promise;
-      if (process.env.SC_DEBUG) console.log(`[SC:debug] aim-click probe ${n + 1}/${vox.length} ${v.x} ${v.y} ${v.z} face=${v.face} -> ${fb ? JSON.stringify(fb) : 'no response'}`);
-      if (fb) return { ok: true, target: { x: v.x, y: v.y, z: v.z }, face: v.face, tried: n + 1, feedback: Promise.resolve(fb) };
+      if (n === 0 && fb) air = fb.nbId ?? fb.id ?? null;
+      const strong = !!(fb && (fb.sound || fb.gui));                                  // lever/button ki awaaz, ya GUI khula
+      const solid = !!(fb && fb.block && (air === null || (fb.id !== undefined && fb.id !== air)));
+      if (process.env.SC_DEBUG) console.log(`[SC:debug] aim-click probe ${n + 1}/${vox.length} ${v.x} ${v.y} ${v.z} face=${v.face} air=${air} -> ${fb ? JSON.stringify(fb) : 'no response'} => ${strong ? 'strong' : solid ? 'block' : 'skip (hawa/resync)'}`);
+      if (strong || solid) return { ok: true, target: { x: v.x, y: v.y, z: v.z }, face: v.face, tried: n + 1, feedback: Promise.resolve(fb) };
+      if (fb) airOnly++;
     }
+    if (airOnly) return { ok: false, error: `aim ke aage ${REACH_LOOK} block tak (${vox.length} blocks) koi asli block nahi mila - server ne sirf khali jagah ka resync bheja. Bot ko block ki taraf dekhne do (aim set karo, jaise /tpahere se) ya \`x y z\` do` };
     return { ok: false, error: `aim ke aage ${REACH_LOOK} block tak (${vox.length} blocks try kiye) kisi ne response nahi diya - bot ko block ki taraf dekhne do (aim set karo, jaise /tpahere se) ya \`x y z\` do` };
   } catch (e) {
     return { ok: false, error: e.message };

@@ -563,9 +563,52 @@ const chat = (fake, o) => fake.emit('text', { type: 'chat', needs_translation: f
     await until(() => /aim se mila, 2 try/.test(text('C1')));
     assert.ok(/\/sc run — bot1/.test(text('C1')) && /right-click kiya @ 10 65 12 \(aim se mila, 2 try\)/.test(text('C1')) && /sound ×1/.test(text('C1')), text('C1'));
     assert.strictEqual(fs.readFileSync(scFile, 'utf8'), before2);
+    // (e) REAL server: khali hawa pe bhi "block update" (resync, layer 0+1, padosi ke saath) aata hai.
+    //     Hawa ko target nahi maanna - asli block (alag id) tak jana, chahe sound na aaye.
+    const AIR = 100; const SOLID = 777;
+    const upd = (x, y, z, id, layer = 0) => fake.emit('update_block', { position: { x, y, z }, block_runtime_id: id, flags: 3, layer });
+    const resyncServer = (solidZ, { sound = false, solidId = SOLID } = {}) => {
+      hooks.onQueue = (n, params) => {
+        const d = params.transaction?.transaction_data;
+        if (n !== 'inventory_transaction' || d?.action_type !== 'click_block') return;
+        const z = d.block_position.z;
+        setTimeout(() => {
+          const id = solidZ !== null && z >= solidZ ? solidId : AIR;
+          upd(10, 65, z, id, 0); upd(10, 65, z, AIR, 1); upd(10, 65, z - 1, AIR, 0);          // clicked (2 layers) + pichla voxel
+          if (sound && z === solidZ) fake.emit('level_sound_event', { sound_id: 1, position: { x: 10.5, y: 65.5, z: z + 0.5 } });
+        }, 20);
+      };
+    };
+    await sleep(2100);
+    reset(); resyncServer(13);
+    chat(fake, { source_name: 'skSky', message: 'pull' });
+    await until(() => /aim se mila/.test(text('C1')) && inst.bot1.inventory.heldSlot === 0);
+    assert.deepStrictEqual(probes(), [11, 12, 13], 'air resyncs (block update x2) are skipped; stops at the first real block');
+    assert.ok(/right-click kiya @ 10 65 13 \(aim se mila, 3 try\)/.test(text('C1')) && /block update ×2 ✅/.test(text('C1')), text('C1'));
+
+    await sleep(2100);                                                         // (f) hawa hi hawa -> jhootha success nahi, saaf error
+    reset(); resyncServer(null);
+    chat(fake, { source_name: 'skSky', message: 'pull' });
+    await until(() => probes().length >= 5 && /koi asli block nahi mila/.test(text('C1')));
+    assert.deepStrictEqual(probes(), [11, 12, 13, 14, 15]);
+    assert.ok(/❌ \/sc — bot1/.test(text('C1')) && !/right-click kiya @ 10 65 11/.test(text('C1')), text('C1'));
+
+    await sleep(2100);                                                         // (g) bot deewar se chipka: pehla voxel hi block
+    reset(); resyncServer(11);
+    chat(fake, { source_name: 'skSky', message: 'pull' });
+    await until(() => /aim se mila, 1 try/.test(text('C1')));
+    assert.deepStrictEqual(probes(), [11], 'first voxel is solid (its id differs from the air behind it) -> accepted at once');
+
+    await sleep(2100);                                                         // (h) sound = pakka saboot (lever/button)
+    reset(); resyncServer(13, { sound: true, solidId: AIR });                  // id same, par awaaz aayi
+    chat(fake, { source_name: 'skSky', message: 'pull' });
+    await until(() => /aim se mila, 3 try/.test(text('C1')));
+    assert.deepStrictEqual(probes(), [11, 12, 13]);
+    assert.ok(/sound ×1/.test(text('C1')), text('C1'));
+
     hooks.onQueue = () => {};
     await run(interaction('sc', 'C1', 'del', { sc: '*' }));
-    ok('aim-click (x y z empty): probes along the look ray with an empty hand, stops at the first block that answers, restores the hand slot; no response / full hotbar -> clear errors; /sc run works the same and saves nothing');
+    ok('aim-click (x y z empty): probes along the look ray with an empty hand, skips air resync (block update on empty space), stops at the first real block / sound, restores the hand slot; no response / all air / full hotbar -> clear errors; /sc run works the same and saves nothing');
   }
 
   // 14) old-format sc.json (name+cmd only) is ignored, not crashed on; /sc del still removes it
