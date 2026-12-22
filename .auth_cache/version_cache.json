@@ -1,0 +1,18 @@
+{
+  "donutsmp.net:19132": {
+    "version": "1.26.60",
+    "transport": "nethernet",
+    "at": "2026-12-19T07:20:21.795Z"
+  },
+
+  "play.cherrycraft.fun:19132": {
+    "version": "1.26.60",
+    "transport": "nethernet",
+    "at": "2026-12-10T05:13:36.929Z"
+  },
+  "bedrock.battlepie.net:443": {
+    "version": "1.26.70",
+    "transport": "nethernet",
+    "at": "2026-12-22T03:31:41.774Z"
+  }
+}
