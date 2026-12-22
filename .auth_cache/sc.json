@@ -1,18 +1,20 @@
 [
   {
+    "season": "bot1",
     "name": "sksky111",
     "cmd": "pull",
     "action": "click",
-    "x": -4363,
-    "y": 66,
-    "z": 2943
+    "x": -4377,
+    "y": 151,
+    "z": 2930
   },
   {
+    "season": "bot1",
     "name": "BigSus25",
     "cmd": "pull",
     "action": "click",
-    "x": -4363,
-    "y": 66,
-    "z": 2943
+    "x": -4377,
+    "y": 151,
+    "z": 2930
   }
 ]

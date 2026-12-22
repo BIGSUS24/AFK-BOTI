@@ -40,7 +40,7 @@ const replies = [];
 const interaction = (commandName, channelId, opts = {}) => ({
   isAutocomplete: () => false, isChatInputCommand: () => true, commandName, channelId,
   channel: { id: channelId }, member: null, replied: false, deferred: false,
-  options: { getString: (n) => opts[n] ?? null, getInteger: (n) => opts[n] ?? null, getChannel: () => null },
+  options: { getString: require('./strictopts')(opts), getInteger: require('./strictopts')(opts), getChannel: () => null },
   reply: async (x) => { replies.push({ commandName, x: require('./unbox')(x) }); },
 });
 const run = async (i) => { for (const f of handlers.interactionCreate) await f(i); await sleep(30); };

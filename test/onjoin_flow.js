@@ -6,6 +6,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+process.env.ONJOIN_GAP_MS = '1500';
+process.env.ONJOIN_GUI_WAIT_MS = '1000'; process.env.ONJOIN_GUI_MAX_MS = '6000';          // test me 2 min ki jagah 1.5s
 const DIR = path.join(os.tmpdir(), `bsb-onjoin-${process.pid}`);
 process.env.AUTH_DIR = DIR; process.env.DISCORD_TOKEN = 'x';
 fs.mkdirSync(DIR, { recursive: true });
@@ -68,7 +70,7 @@ async function cmd(commandName, channelId, opts = {}, sub = null) {
   let out = null;
   const set = async (x) => { out = x; };
   const i = { isAutocomplete: () => false, isChatInputCommand: () => true, commandName, channelId, channel: { id: channelId }, member: null,
-    options: { getString: (n) => opts[n] ?? null, getInteger: (n) => opts[n] ?? null, getChannel: () => null, getSubcommand: () => sub },
+    options: { getString: require('./strictopts')(opts), getInteger: require('./strictopts')(opts), getChannel: () => null, getSubcommand: () => sub },
     reply: set, editReply: set, followUp: set, deferReply: async () => {} };
   for (const f of handlers.interactionCreate) await f(i);
   await sleep(20);
@@ -115,16 +117,44 @@ const log = console.log;
   assert.ok(/onjoin 1\/2 — bot1[\s\S]*onjoin 2\/2 — bot1[\s\S]*GUI slot \*\*13\*\*/.test(text('C1')), text('C1'));
   ok('after join: command, then inventory item -> waits for GUI -> clicks slot, in order');
 
-  // GUI na khule -> fail, aage ke kaam roke
+  // GUI der se khule -> message, par wait jaari; khulte hi click + aage ke kaam
   await oj('C1', 'add', { cmd: '/after', time: '0' });
   delete open.bot1; guiOpens = false; clear();
   await cmd('join', 'C1', { address: 'a.example' });              // loop guard reset
   inst.bot1.emit('spawn');
-  await sleep(9000);
+  await sleep(3700);                                               // 1s + 0.5s + 1s (GUI wait) + margin
+  await flushed();
+  assert.deepStrictEqual(kinds(), ['send:/server survival', 'inv:0'], 'no click yet, no /after yet');
+  assert.ok(/⏳ \/onjoin 2\/3 — bot1\nGUI 1s me nahi khula - intezaar kar raha hoon, khulte hi slot \*\*13\*\* click karunga/.test(text('C1')), text('C1'));
+  assert.ok(!/Fail/.test(text('C1')), 'waiting is not a failure');
+  const lock = Promise.race([cmd('guiclick', 'C1', { action: 'inv', slot: 0 }), sleep(1500).then(() => 'blocked')]);   // wait holds no lock
+  assert.notStrictEqual(await lock, 'blocked', 'bot stays usable while waiting for the GUI');
+  clear();
+  const slots = []; slots[13] = { network_id: 5 }; open.bot1 = { windowId: 3, slots };                              // GUI finally opens
+  await sleep(700);
+  assert.deepStrictEqual(kinds(), ['click:13', 'send:/after'], 'second click goes out as soon as the GUI opens, then the rest');
+  await flushed();
+  assert.ok(/GUI slot \*\*13\*\* click kiya/.test(text('C1')) && !/Fail/.test(text('C1')));
+  ok('GUI opens late: notice after 1s, keeps waiting, clicks the moment it opens, continues');
+
+  // GUI kabhi na khule -> max wait ke baad fail
+  delete open.bot1; clear();
+  await cmd('join', 'C1', { address: 'a.example' });
+  inst.bot1.emit('spawn');
+  await sleep(8200);                                               // 1.5s + 6s max wait
+  await flushed();
   assert.deepStrictEqual(kinds(), ['send:/server survival', 'inv:0']);
-  assert.ok(/GUI 5s me nahi khula[\s\S]*Baaki 1 kaam roke/.test(text('C1')), text('C1'));
-  guiOpens = true;
-  ok('GUI never opens -> reported, remaining steps stopped');
+  assert.ok(/nahi khula - rukk gaya[\s\S]*Baaki 1 kaam roke/.test(text('C1')), text('C1'));
+  ok('GUI never opens -> reported after the max wait, remaining steps stopped');
+
+  // wait ke dauran disconnect -> chupchap band
+  clear();
+  await cmd('join', 'C1', { address: 'a.example' });
+  inst.bot1.emit('spawn'); await sleep(2800); inst.bot1.emit('down', 'x');
+  open.bot1 = { windowId: 3, slots }; await sleep(2000);
+  assert.deepStrictEqual(kinds(), ['send:/server survival', 'inv:0'], 'no click after disconnect');
+  guiOpens = true; delete open.bot1;
+  ok('disconnect while waiting for the GUI cancels it');
 
   // disconnect / leave pe band
   clear(); inst.bot1.emit('spawn'); await sleep(300); inst.bot1.emit('down', 'x'); await sleep(1500);
@@ -138,13 +168,23 @@ const log = console.log;
   await oj('C1', 'add', { cmd: '/loop', time: '0' });
   await cmd('join', 'C1', { address: 'a.example' });
   clear();
-  for (let k = 0; k < 5; k++) { inst.bot1.emit('spawn'); await sleep(150); }
-  await flushed();
-  assert.strictEqual(kinds().length, 3, 'max 3 runs in 5 min');
-  assert.ok(/roka — bot1/.test(text('C1')));
+  for (let k = 0; k < 3; k++) { inst.bot1.emit('spawn'); await sleep(150); }   // pehle 3 rejoin: normal, turant
+  assert.strictEqual(kinds().length, 3, 'first 3 runs are normal');
+  inst.bot1.emit('spawn'); await sleep(200);
+  assert.strictEqual(kinds().length, 3, '4th rejoin within 5 min waits (slow mode)');
+  await sleep(1700);
+  assert.strictEqual(kinds().length, 4, '...and runs after the gap - not dropped');
+  inst.bot1.emit('spawn'); inst.bot1.emit('spawn'); await sleep(200);          // aur rejoin: ek hi pending run
+  inst.bot1.emit('down', 'x'); await sleep(2500);
+  assert.strictEqual(kinds().length, 4, 'disconnect while waiting cancels it');
+  inst.bot1.emit('spawn'); await sleep(1700);
+  assert.strictEqual(kinds().length, 5, 'next rejoin still runs (once per gap)');
+  await sleep(2500);
+  assert.strictEqual(kinds().length, 5, 'bot stays -> nothing more runs');
+  assert.ok(!/roka/.test(text('C1')), 'never shows "stopped"');
   clear(); await cmd('join', 'C1', { address: 'a.example' }); inst.bot1.emit('spawn'); await sleep(200);
-  assert.strictEqual(kinds().length, 1, '/join resets the guard');
-  ok('reconnect loop guard');
+  assert.strictEqual(kinds().length, 1, 'manual /join resets and runs at once');
+  ok('rejoin loop: first 3 normal, then once per 2 min (never stops); stays put -> finished');
 
   await boot();
   await sleep(4000);                                        // restart wala auto-rejoin nikal jaye

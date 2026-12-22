@@ -47,7 +47,7 @@ const interaction = (commandName, channelId, sub, opts = {}) => {
   const i = {
     isAutocomplete: () => false, isChatInputCommand: () => true, commandName, channelId, channel: { id: channelId }, member: null,
     replied: false, deferred: false,
-    options: { getSubcommand: () => sub, getString: (n) => opts[n] ?? null, getInteger: (n) => opts[n] ?? null, getChannel: () => null },
+    options: { getSubcommand: () => sub, getString: require('./strictopts')(opts), getInteger: require('./strictopts')(opts), getChannel: () => null },
     reply: async (x) => { i.replied = true; replies.push(typeof x === 'string' ? x : require('./unbox')(x).content); },
   };
   return i;

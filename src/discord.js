@@ -37,6 +37,7 @@ const sc = require('./sc');
 const { createSync } = require('./sync');
 const onjoin = require('./onjoin');
 const ui = require('./ui');
+const access = require('./access');
 const fs = require('fs');
 const path = require('path');
 
@@ -57,8 +58,9 @@ const FLUSH_MS = 1500;
 const EPHEMERAL = MessageFlags.Ephemeral;
 const WAIT_GUI_OPEN_MS = 3000;           // GUI khula hai par content abhi aa raha (slow network) - itna wait, phir click
 const SYNC_JOIN_GAP_MS = 3000;           // /sync + /join: bots ek-ek karke judte hain (logins ek saath na ho)
-const ONJOIN_MAX_RUNS = 3;               // itni der me isse zyada baar join hua to /onjoin roko (loop: kaam hi reconnect karwa raha)
+const ONJOIN_MAX_RUNS = 3;               // 5 min me itni baar chal chuka (bot baar-baar rejoin kar raha) to ab dheema: har 2 min me ek baar
 const ONJOIN_WINDOW_MS = 5 * 60 * 1000;
+const ONJOIN_SLOW_GAP_MS = Number(process.env.ONJOIN_GAP_MS) || 2 * 60 * 1000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ── Embed "boxes" (GUI log, bot log, important messages) ─────────────────────────────────────
@@ -195,7 +197,7 @@ function buildCommands() {
 async function startDiscord() {
   const token = process.env.DISCORD_TOKEN;
   const guildId = String(process.env.DISCORD_GUILD_ID || '').trim().replace(/^["']|["']$/g, '') || null;
-  const roleId = process.env.DISCORD_CONTROL_ROLE_ID || null;
+  const roleIds = access.parseRoleIds(process.env.DISCORD_CONTROL_ROLE_IDS || process.env.DISCORD_CONTROL_ROLE_ID);   // ek ya kai role ID
 
   const client = new Client({
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
@@ -213,7 +215,9 @@ async function startDiscord() {
   const logBacklog = [];                         // log lines before /setlogchannel was used
   const channelCache = new Map();
 
-  const hasRole = (x) => !roleId || !!x.member?.roles?.cache?.has(roleId);
+  const hasRole = (x) => access.allowed(roleIds, x);
+  if (roleIds.length) console.log(`[Discord] 🔒 Sirf ${roleIds.length} role ID wale log bot chala sakte hain.`);
+  else console.warn('[Discord] ⚠️ DISCORD_CONTROL_ROLE_ID set nahi hai - server ka koi bhi member bot chala sakta hai.');
   const persist = () => store.save(data);
   const sessionOf = (name) => data.sessions[name];
 
@@ -474,18 +478,26 @@ async function startDiscord() {
     const steps = onjoin.forSeason(name);
     if (!steps.length) return;
     const ch = sessionOf(name)?.channelId;
+    const alive = () => onjoinRun.get(name) === run && bots.get(name) === bot && bot.connected;
     const recent = (onjoinHistory.get(name) || []).filter((t) => Date.now() - t < ONJOIN_WINDOW_MS);
-    if (recent.length >= ONJOIN_MAX_RUNS) {
-      queueTo(ch, box({ color: COLORS.warn, title: `⚠️ /onjoin roka — ${name}`, description: `${ONJOIN_WINDOW_MS / 60000} min me ${recent.length} baar chal chuka, bot baar-baar reconnect ho raha hai. Is baar nahi chalaya. \`/onjoin list\` check karo; \`/join\` se dobara chalu hoga.` }));
-      return;
+    if (recent.length >= ONJOIN_MAX_RUNS) {                     // baar-baar rejoin: roko nahi, pichhle run ke 2 min baad chalao
+      const wait = recent[recent.length - 1] + ONJOIN_SLOW_GAP_MS - Date.now();
+      if (wait > 0) {
+        console.log(`[OnJoin:${name}] baar-baar rejoin - ${Math.ceil(wait / 1000)}s baad chalega`);
+        await sleep(wait);
+        if (!alive()) return;                                   // bot tab tak gaya / naya rejoin aaya -> wo apna run dekhega
+      }
     }
     onjoinHistory.set(name, [...recent, Date.now()]);
-    const alive = () => onjoinRun.get(name) === run && bots.get(name) === bot && bot.connected;
     for (const [k, step] of steps.entries()) {
       await sleep(step.time * 1000);
       if (!alive()) return;
-      const r = await bot.runExclusive(() => (alive() ? onjoin.runStep(bot, step) : null));
-      if (!r || onjoinRun.get(name) !== run) return;
+      const r = await onjoin.runStep(bot, step, {
+        alive,
+        locked: (fn) => bot.runExclusive(() => (alive() ? fn() : null)),
+        notify: (t) => queueTo(ch, box({ color: COLORS.warn, title: `⏳ /onjoin ${k + 1}/${steps.length} — ${name}`, description: t })),
+      });
+      if (!r || r.cancelled || onjoinRun.get(name) !== run) return;
       const left = steps.length - k - 1;
       const lines = [...r.done.map((t) => `▸ ${t}`), r.ok ? '' : `**Fail:** ${r.error}${left ? `\nBaaki ${left} kaam roke.` : ''}`].filter(Boolean);
       queueTo(ch, box({ color: r.ok ? COLORS.ok : COLORS.error, title: `${r.ok ? '⚙️' : '❌'} /onjoin ${k + 1}/${steps.length} — ${name}`, description: lines.join('\n') }));
@@ -721,7 +733,7 @@ async function startDiscord() {
 
   /** Dropdown ka jawab. */
   function handleSyncPick(i) {
-    if (!hasRole(i)) return reply(i, '⛔ You need the control role to use this bot.');
+    if (!hasRole(i)) return reply(i, '⛔ You need the control role to use this bot. (Control role chahiye - admin se role maango.)');
     const shown = i.component.options.map((o) => o.value);
     const r = sync.set(i.values, shown, Object.keys(data.sessions));
     if (r.error) return i.update({ content: `${r.error} Neeche se aur tick karo.` });   // menu wahi rehta hai
@@ -802,6 +814,7 @@ async function startDiscord() {
   client.on(Events.InteractionCreate, async (i) => {
     try {
       if (i.isAutocomplete()) {
+        if (!hasRole(i)) { try { return await i.respond([]); } catch { return; } }   // bina role ke suggestions (inventory/GUI naam) bhi nahi
         const f = i.options.getFocused(true);
         if (i.commandName === 'guiclick' && f.name === 'slot') {
           let choices = [];
@@ -850,7 +863,7 @@ async function startDiscord() {
       }
       if (i.isStringSelectMenu?.() && i.customId === 'sync:pick') return await handleSyncPick(i);
       if (!i.isChatInputCommand()) return;
-      if (!hasRole(i)) return reply(i, '⛔ You need the control role to use this bot.');
+      if (!hasRole(i)) return reply(i, '⛔ You need the control role to use this bot. (Control role chahiye - admin se role maango.)');
 
       switch (i.commandName) {
         case 'newseason': {
@@ -1053,7 +1066,7 @@ async function startDiscord() {
             return i.reply(`🗑️ **${sn}**: \`/sc\` delete ho gaya (${old}).${r.left.length ? ` Is season me baaki ${r.left.length} saved.` : ' Is season me ab koi chat command action nahi chalayega.'}${note}`);
           }
           if (sub === 'run') {
-            const v = sc.validateRun({ action: i.options.getString('action', true), x: i.options.getInteger('x', true), y: i.options.getInteger('y', true), z: i.options.getInteger('z', true), block: i.options.getString('block') });
+            const v = sc.validateRun({ action: i.options.getString('action', true), x: i.options.getInteger('x'), y: i.options.getInteger('y'), z: i.options.getInteger('z'), block: i.options.getString('block') });
             if (!v.ok) return reply(i, v.error);
             const sn = seasonOfChannel(i.channelId);
             const bot = sn && bots.get(sn);
@@ -1072,7 +1085,7 @@ async function startDiscord() {
           }
           const v = sc.validate({
             season: seasonOfChannel(i.channelId), user: i.options.getString('user', true), cmd: i.options.getString('cmd', true), action: i.options.getString('action', true),
-            x: i.options.getInteger('x', true), y: i.options.getInteger('y', true), z: i.options.getInteger('z', true), block: i.options.getString('block'),
+            x: i.options.getInteger('x'), y: i.options.getInteger('y'), z: i.options.getInteger('z'), block: i.options.getString('block'),
           });
           if (!v.ok) return reply(i, v.error);
           const r = sc.add(v.cfg);
@@ -1102,6 +1115,7 @@ async function startDiscord() {
     if (msg.author.bot || !msg.content?.trim()) return;
     const name = store.sessionForChannel(data, msg.channelId);
     if (!name || !bots.has(name)) return;
+    if (roleIds.length && !msg.member && msg.guild) { try { await msg.guild.members.fetch(msg.author.id); } catch { /* member nahi mila -> role nahi maana jayega */ } }
     if (!hasRole(msg)) { try { await msg.react('⛔'); } catch { /* no permission */ } return; }
 
     const targets = [name, ...syncPeers(name)];                 // synced ho to message sab saathiyon se bhi jata hai

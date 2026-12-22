@@ -67,7 +67,7 @@ async function cmd(commandName, channelId, opts = {}, sub = null) {
   const set = async (x) => { out += typeof x === 'string' ? x : unbox(x).content || ''; };
   const i = { isAutocomplete: () => false, isChatInputCommand: () => true, commandName, channelId, channel: { id: channelId }, member: null,
     replied: false, deferred: false,
-    options: { getString: (n) => opts[n] ?? null, getInteger: (n) => opts[n] ?? null, getChannel: () => null, getSubcommand: () => sub },
+    options: { getString: require('./strictopts')(opts), getInteger: require('./strictopts')(opts), getChannel: () => null, getSubcommand: () => sub },
     reply: set, editReply: set, followUp: set, deferReply: async () => {} };
   for (const f of handlers.interactionCreate) await f(i);
   await sleep(20);

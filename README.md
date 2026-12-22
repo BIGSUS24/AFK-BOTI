@@ -12,6 +12,12 @@ npm test                 # offline checks (cycle logic, swap, 26.70 override)
 ```
 Discord bot invite karte time scopes: `bot` + `applications.commands`, aur Developer Portal me **Message Content Intent** ON karo.
 
+## Role se access (kaun bot chala sakta hai)
+`.env` me `DISCORD_CONTROL_ROLE_ID=` me role ki ID daalo (kai role: `111,222`). Role ID: Discord me Developer Mode ON, Server Settings > Roles > role pe right click > Copy Role ID.
+- Bina role wale: slash command pe ⛔ message, suggestions (autocomplete) khali, season channel me likha message bot tak nahi jata (⛔ reaction).
+- Khali chhodo to pehle jaisa: server ka har member chala sakta hai (start pe warning aati hai).
+- Role badalne ke baad bot restart karo.
+
 ## Commands
 | Command | Kaam |
 |---|---|
@@ -37,7 +43,7 @@ Discord bot invite karte time scopes: `bot` + `applications.commands`, aur Devel
 - `/onjoin add inv:0 gui:13 time:3s` - inventory slot 0 ka item use, GUI khulne par slot 13 click. Sirf `gui:` bhi chalta hai (menu ke andar menu).
 - `/onjoin list`, `/onjoin del step:` (suggestions + "Sabhi").
 - Har season ka apna list (max 10), restart ke baad bhi. `time` = pichhle kaam ke baad (pehla: join ke baad), default 3s.
-- Kaam fail ho (GUI na khule) to aage ke kaam ruk jate hain. 5 min me 3 se zyada baar join ho to rok diya jata hai (loop se bachav); `/join` se dobara chalu.
+- GUI 5s me na khule to ⏳ message aata hai, par bot wait karta rehta hai aur GUI khulte hi click bhejta hai (5 min tak khula hi na to fail, aage ke kaam ruk jate hain). Normal me har join / reconnect par 3s (apna `time`) baad chalta hai. Bot 5 min me 3 baar rejoin ho chuka ho to uske baad har 2 minute me ek baar (rukta nahi). Bot server me ruk jaye to kaam wahin khatam.
 - `/sync` on ho to `add` / `del` synced bots par bhi.
 
 ## Rang wale box

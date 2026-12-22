@@ -50,7 +50,7 @@ const interaction = (commandName, channelId, opts = {}) => {
   const i = {
     isAutocomplete: () => false, isChatInputCommand: () => true, commandName, channelId, channel: { id: channelId }, member: null,
     replied: false, deferred: false,
-    options: { getString: (n) => opts[n] ?? null, getInteger: (n) => opts[n] ?? null, getBoolean: (n) => opts[n] ?? null, getChannel: () => null },
+    options: { getString: require('./strictopts')(opts), getInteger: require('./strictopts')(opts), getBoolean: (n) => opts[n] ?? null, getChannel: () => null },
     reply: async (x) => { i.replied = true; replies.push(require('./unbox')(x)); },
     deferReply: async () => { i.deferred = true; },
     editReply: async (x) => { replies.push(require('./unbox')(x)); },

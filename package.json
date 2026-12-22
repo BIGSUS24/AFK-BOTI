@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node start.js",
     "start:direct": "node src/main.js",
-    "test": "node test/smoke.js && node test/discord_flow.js && node test/gui_flow.js && node test/register.js && node test/sc_flow.js && node test/seasons_flow.js && node test/sync_flow.js && node test/onjoin_flow.js"
+    "test": "node test/smoke.js && node test/discord_flow.js && node test/gui_flow.js && node test/register.js && node test/sc_flow.js && node test/seasons_flow.js && node test/sync_flow.js && node test/onjoin_flow.js && node test/access_flow.js"
   },
   "engines": {
     "node": ">=24.0.0"

@@ -23,7 +23,8 @@ const CMD_MAX = 200;
 const DEFAULT_TIME = 3;
 const MAX_TIME = 600;
 const ITEM_WAIT_MS = 5000;                 // join ke turant baad inventory aane me der ho sakti hai
-const GUI_WAIT_MS = 5000;
+const GUI_WAIT_MS = Number(process.env.ONJOIN_GUI_WAIT_MS) || 5000;           // itni der baad "abhi nahi khula" message (wait jaari rehta hai)
+const GUI_MAX_WAIT_MS = Number(process.env.ONJOIN_GUI_MAX_MS) || 5 * 60 * 1000;  // GUI kabhi na khule to itne baad hi haar mano
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const has = (v) => v !== undefined && v !== null && v !== '';
 
@@ -131,31 +132,52 @@ async function until(ready, ms) {
   return ready();
 }
 
-/** Ek kaam chalao. Never throws. @returns {{ok:boolean, done:string[], error?:string}} */
-async function runStep(bot, step) {
+/**
+ * Ek kaam chalao. Never throws. @returns {{ok:boolean, done:string[], error?:string, cancelled?:boolean}}
+ * hooks (sab optional): alive() - false ho to wait band; locked(fn) - bot ka lock sirf action ke dauran (GUI ka intezaar lock ke bahar,
+ * taaki beech me /guiclick jaise kaam na atkein); notify(text) - "GUI abhi nahi khula" message.
+ */
+async function runStep(bot, step, hooks = {}) {
   const done = [];
   const fail = (error) => ({ ok: false, done, error });
+  const alive = hooks.alive || (() => true);
+  const locked = hooks.locked || ((fn) => fn());
+  const CANCELLED = { ok: false, done, cancelled: true };
   try {
     if (!bot.connected) return fail('bot connected nahi hai');
     // naya GUI kholne wala kaam: purana khula ho to band, warna click usi me lag jata
     const fresh = async () => { if (has(step.gui) && bot.getOpenContainer?.()) await bot.closeContainer(); };
-    if (has(step.inv)) {
-      await until(() => !gui.isEmptySlot(bot.inventory?.slots?.[step.inv]), ITEM_WAIT_MS);
-      await fresh();
-      const r = await gui.useInventorySlot(bot, step.inv);
-      if (!r.ok) return fail(r.error || 'inventory use fail');
-      done.push(`inventory slot **${step.inv}** use kiya${r.label ? ` (${gui.cleanLabel(r.label) || r.label})` : ''}`);
-    } else if (step.cmd) {
-      await fresh();
-      bot.send(step.cmd);
-      done.push(`\`${step.cmd.replace(/`/g, "'")}\` bheja`);
+    if (has(step.inv) || step.cmd) {
+      const first = await locked(async () => {
+        if (has(step.inv)) {
+          await until(() => !gui.isEmptySlot(bot.inventory?.slots?.[step.inv]), ITEM_WAIT_MS);
+          await fresh();
+          const r = await gui.useInventorySlot(bot, step.inv);
+          if (!r.ok) return fail(r.error || 'inventory use fail');
+          done.push(`inventory slot **${step.inv}** use kiya${r.label ? ` (${gui.cleanLabel(r.label) || r.label})` : ''}`);
+        } else {
+          await fresh();
+          bot.send(step.cmd);
+          done.push(`\`${step.cmd.replace(/`/g, "'")}\` bheja`);
+        }
+        return null;
+      });
+      if (first === null || first === undefined) { if (!alive()) return CANCELLED; } else if (first.ok === false) return first;
     }
     if (has(step.gui)) {
       const open = () => bot.getOpenContainer?.();
-      await until(() => open() && !gui.isEmptySlot((open().slots || [])[step.gui]), GUI_WAIT_MS);
-      if (!open()) return fail(`GUI ${GUI_WAIT_MS / 1000}s me nahi khula`);
+      const ready = () => open() && !gui.isEmptySlot((open().slots || [])[step.gui]);
+      await until(() => ready() || !alive(), GUI_WAIT_MS);
+      if (!alive()) return CANCELLED;
+      if (!ready()) {                                            // der ho rahi hai: message do, par wait karte raho
+        hooks.notify?.(`GUI ${GUI_WAIT_MS / 1000}s me nahi khula - intezaar kar raha hoon, khulte hi slot **${step.gui}** click karunga.`);
+        await until(() => ready() || !alive(), GUI_MAX_WAIT_MS - GUI_WAIT_MS);
+        if (!alive()) return CANCELLED;
+        if (!open()) return fail(`GUI ${Math.round(GUI_MAX_WAIT_MS / 60000)} min tak nahi khula - rukk gaya`);
+      }
       await sleep(150);
-      const r = await gui.clickSlotOnce(bot, step.gui);
+      const r = await locked(() => gui.clickSlotOnce(bot, step.gui));
+      if (!r) return CANCELLED;
       if (!r.ok) return fail(r.error || 'click fail');
       done.push(`GUI slot **${step.gui}** click kiya${r.label ? ` (${gui.cleanLabel(r.label) || r.label})` : ''}`);
     }

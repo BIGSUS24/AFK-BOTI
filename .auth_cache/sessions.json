@@ -107,7 +107,7 @@
       "server": {
         "address": "bedrock.battlepie.net",
         "port": 443,
-        "proxy": "158.173.247.130:19999"
+        "proxy": "151.241.19.36:19999"
       },
       "online": true,
       "account": {
