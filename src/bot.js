@@ -44,7 +44,22 @@ const AUTH_WAIT_MS      = 300_000;                 // device-code login window
 const INPUT_TICK_MS     = 50;
 const LATENCY_SCALE     = BigInt(Number.parseInt(process.env.MC_LATENCY_SCALE, 10) || 1_000_000);
 const TICK_SYNC_MS      = 1000;
+// Potion effect names (Bedrock effect id) - /status
+const EFFECT_NAMES = { 1: 'Speed', 2: 'Slowness', 3: 'Haste', 4: 'Mining Fatigue', 5: 'Strength', 6: 'Instant Health', 7: 'Instant Damage', 8: 'Jump Boost', 9: 'Nausea', 10: 'Regeneration', 11: 'Resistance', 12: 'Fire Resistance', 13: 'Water Breathing', 14: 'Invisibility', 15: 'Blindness', 16: 'Night Vision', 17: 'Hunger', 18: 'Weakness', 19: 'Poison', 20: 'Wither', 21: 'Health Boost', 22: 'Absorption', 23: 'Saturation', 24: 'Levitation', 25: 'Fatal Poison', 26: 'Conduit Power', 27: 'Slow Falling', 28: 'Bad Omen', 29: 'Hero of the Village', 30: 'Darkness', 31: 'Trial Omen', 32: 'Wind Charged', 33: 'Weaving', 34: 'Oozing', 35: 'Infested', 36: 'Raid Omen' };
 const NO_RETRY_KICK     = /ban|whitelist|white-list|not allowed to join|permanently/i;
+// /hit: one left click every HIT.everyMs; mobs within HIT.reach blocks (eye to hitbox, survival reach is 3) get attacked.
+const HIT = {
+  everyMs: Math.max(250, Number.parseInt(process.env.HIT_INTERVAL_MS, 10) || 1500),
+  reach: Number(process.env.HIT_REACH) || 3,
+};
+// Entities that are not mobs: hitting them does nothing useful (or breaks them - item frames, armor stands).
+// Players arrive through add_player, which is not tracked, so /hit never attacks a player.
+const NOT_MOBS = new Set(['item', 'xp_orb', 'xp_bottle', 'arrow', 'thrown_trident', 'snowball', 'egg', 'ender_pearl', 'eye_of_ender_signal',
+  'splash_potion', 'lingering_potion', 'fireball', 'small_fireball', 'dragon_fireball', 'wither_skull', 'wither_skull_dangerous',
+  'shulker_bullet', 'llama_spit', 'wind_charge_projectile', 'breeze_wind_charge_projectile', 'fireworks_rocket', 'fishing_hook',
+  'armor_stand', 'painting', 'leash_knot', 'item_frame', 'glow_item_frame', 'minecart', 'chest_minecart', 'hopper_minecart', 'tnt_minecart',
+  'command_block_minecart', 'boat', 'chest_boat', 'falling_block', 'tnt', 'lightning_bolt', 'area_effect_cloud', 'evocation_fang',
+  'ender_crystal', 'npc', 'agent', 'tripod_camera']);
 
 const EMOJI_BY_LINE = [
   [/^Plan:/, '🧭'], [/^Cycle \d+\/\d+: trying/, '🔄'], [/^Cycle .* finished/, '⏳'], [/^Connecting/, '🔌'],
@@ -106,12 +121,13 @@ class Bot extends EventEmitter {
   /** Join (or switch to) a server. Resolves when spawned, rejects after all cycles failed. */
   // proxy: optional ss:// link. All traffic to the server (signalling + game)
   // then leaves from the proxy's IP; RakNet is skipped since it can't be proxied.
-  async join(address, port = 19132, proxy = null) {
+  // opts.cycles: kam cycles (jaise /reconnect = 1 = har transport sirf ek baar); default SWITCH_CYCLES.
+  async join(address, port = 19132, proxy = null, opts = {}) {
     this.server = { address: String(address).trim(), port: Number(port) || 19132, proxy: proxy || null };
     this.wantOnline = true;
     this.reconnectTries = 0;
     clearTimeout(this.reconnectTimer);
-    await this._smartConnect();
+    await this._smartConnect(opts?.cycles);
     this.reconnectTries = 0;
   }
 
@@ -212,6 +228,68 @@ class Bot extends EventEmitter {
     return out;
   }
 
+  // ── /hit: left click ──────────────────────────────────────────────────
+
+  /**
+   * One left click, like a player's: arm swing, and when a mob is within reach, turn to it and attack it
+   * (the server only deals damage for an attack on a named entity; a bare swing hits nothing).
+   * @returns {string|null} the mob that was hit, or null for a swing at the air
+   */
+  hit() {
+    if (!this.connected || !this.client) throw new Error('Not connected');
+    const eye = { x: this.pos.x, y: this.pos.y + 1.62, z: this.pos.z };
+    let target = null; let best = HIT.reach;
+    for (const e of this.entities.values()) {
+      if (NOT_MOBS.has(e.type)) continue;
+      const d = hitboxDistance(eye, e.pos);
+      if (d <= best) { target = e; best = d; }
+    }
+    if (target) {
+      // Face it first: servers and anti-cheats check that an attack goes where the player looks.
+      const dx = target.pos.x - eye.x; const dy = target.pos.y + 0.9 - eye.y; const dz = target.pos.z - eye.z;
+      this.rot = { yaw: Math.atan2(-dx, dz) * 180 / Math.PI, pitch: -Math.atan2(dy, Math.hypot(dx, dz)) * 180 / Math.PI };
+      this._sendAuthInput();
+    }
+    this.client.queue('animate', { action_id: 'swing_arm', runtime_entity_id: this.runtimeId || 0n, data: 0, has_swing_source: false, hand: 'main_hand' });
+    if (!target) return null;
+    this.client.queue('inventory_transaction', {
+      transaction: {
+        legacy: { legacy_request_id: 0 },
+        transaction_type: 'item_use_on_entity',
+        actions: [],
+        transaction_data: {
+          entity_runtime_id: target.runtimeId,
+          action_type: 'attack',
+          hotbar_slot: Number(this.inventory.heldSlot || 0),
+          hand: 'main_hand',
+          held_item: this._getHeldItem(),
+          player_pos: eye,
+          click_pos: { x: 0, y: 0, z: 0 },
+        },
+      },
+    });
+    return target.type;
+  }
+
+  /**
+   * /hit loop: a left click every HIT.everyMs until turned off. Survives disconnects (waits, then goes on after the
+   * rejoin); skips while dead or while a GUI is open. Counters stay after `off` so the last run can be shown.
+   */
+  setAutoHit(on) {
+    clearInterval(this._hitTimer); this._hitTimer = null;
+    if (!on) { if (this.autoHit) this.autoHit = { ...this.autoHit, on: false, stoppedAt: Date.now() }; return; }
+    this.autoHit = { on: true, since: Date.now(), hits: 0, swings: 0, last: null };
+    this._hitTimer = setInterval(() => {
+      if (!this.connected || this.dead || this.openContainer) return;
+      try {
+        const mob = this.hit();
+        this.autoHit.swings++;
+        if (mob) { this.autoHit.hits++; this.autoHit.last = mob; }
+      } catch { /* connection going away - the next tick checks again */ }
+    }, HIT.everyMs);
+    this._hitTimer.unref?.();
+  }
+
   // ── Inventory / GUI primitives (used by gui.js - reference protocol/client.js) ──
 
   getActiveVersion() { return this.activeVersion || FALLBACK_VERSION; }
@@ -287,6 +365,17 @@ class Bot extends EventEmitter {
     return item.raw || item;
   }
 
+  /** Own potion effects: [{ id, name, level, leftMs | null }] (expired ones are dropped). */
+  activeEffects() {
+    const now = Date.now();
+    const out = [];
+    for (const [id, f] of this.effects) {
+      if (f.until !== null && f.until <= now) { this.effects.delete(id); continue; }
+      out.push({ id, name: EFFECT_NAMES[id] || `Effect ${id}`, level: f.amp + 1, leftMs: f.until === null ? null : f.until - now });
+    }
+    return out;
+  }
+
   status() {
     return {
       name: this.name,
@@ -300,7 +389,8 @@ class Bot extends EventEmitter {
 
   // ── Smart connect: cycles over RakNet / NetherNet ─────────────────────────
 
-  async _smartConnect() {
+  async _smartConnect(cycles) {
+    const MAX = Math.max(1, Math.min(MAX_CYCLES, Number.parseInt(cycles, 10) || MAX_CYCLES));
     const gen = ++this.gen;
     this.emit('_abortConnect', 'superseded');
     const stale = () => gen !== this.gen;
@@ -347,7 +437,7 @@ class Bot extends EventEmitter {
       const errors = {};
       const reached = new Set();
 
-      for (let cycle = 1; cycle <= MAX_CYCLES; cycle++) {
+      for (let cycle = 1; cycle <= MAX; cycle++) {
         // transports that reached the server before go first
         order = [...order].sort((a, b) => (reached.has(b) ? 1 : 0) - (reached.has(a) ? 1 : 0));
         const active = order.filter((t) => !disabled.has(t));
@@ -356,7 +446,7 @@ class Bot extends EventEmitter {
         for (let i = 0; i < active.length; i++) {
           const transport = active[i];
           if (stale()) throw aborted();
-          this._info(`Cycle ${cycle}/${MAX_CYCLES}: trying ${tName(transport)}…`);
+          this._info(`Cycle ${cycle}/${MAX}: trying ${tName(transport)}…`);
           try {
             await this._runVersionAttempts({
               transport, plan, map, address, resolvedHost, port, stale, aborted,
@@ -381,21 +471,21 @@ class Bot extends EventEmitter {
             }
             const next = active[i + 1] || null;
             const ex = explain(err);
-            this._info(`${tName(transport)} fail (cycle ${cycle}/${MAX_CYCLES}) - ${ex.title}${next ? ` → ${tName(next)} pe swap` : ' → agla cycle'}\n💡 ${ex.hint}\n🧾 ${clip(err, 160)}`, ex.emoji, true);
+            this._info(`${tName(transport)} fail (cycle ${cycle}/${MAX}) - ${ex.title}${next ? ` → ${tName(next)} pe swap` : cycle < MAX ? ' → agla cycle' : ''}\n💡 ${ex.hint}\n🧾 ${clip(err, 160)}`, ex.emoji, true);
             this._destroyClient();
             await sleep(300);
           }
         }
-        if (cycle < MAX_CYCLES) {
+        if (cycle < MAX) {
           const wait = CYCLE_DELAYS_MS[Math.min(cycle - 1, CYCLE_DELAYS_MS.length - 1)];
-          this._info(`Cycle ${cycle}/${MAX_CYCLES} finished without a join - next cycle in ${wait / 1000}s`);
+          this._info(`Cycle ${cycle}/${MAX} finished without a join - next cycle in ${wait / 1000}s`);
           await sleep(wait);
           if (stale()) throw aborted();
         }
       }
 
       const parts = Object.entries(errors).map(([t, e]) => `${tName(t)}: ${clip(e, 160)}`);
-      const final = new Error(`All ${MAX_CYCLES} cycles failed - ${parts.join(' · ')}`);
+      const final = new Error(`All ${MAX} cycle${MAX > 1 ? 's' : ''} failed - ${parts.join(' · ')}`);
       final.code = 'ALL_CYCLES_FAILED';
       final.errors = errors;
       throw final;
@@ -700,6 +790,28 @@ class Bot extends EventEmitter {
       if (teleport) this._teleportAck = true;
     });
 
+    // Mobs around us, for /hit. Positions are feet positions; delta moves carry absolute coordinates (only the changed ones).
+    const mobType = (t) => String(t || '').replace(/^minecraft:/, '');
+    c.on('add_entity', (p) => {
+      const e = { runtimeId: p.runtime_id, type: mobType(p.entity_type), pos: this._vec3(p.position, this.pos) };
+      this.entities.set(String(p.runtime_id), e);
+      this._entityByUnique.set(String(p.unique_id), String(p.runtime_id));
+    });
+    c.on('move_entity', (p) => {
+      const e = this.entities.get(String(p.runtime_entity_id));
+      if (e) e.pos = this._vec3(p.position, e.pos);
+    });
+    c.on('move_entity_delta', (p) => {
+      const e = this.entities.get(String(p.runtime_entity_id));
+      if (e) e.pos = this._vec3(p, e.pos);
+    });
+    c.on('remove_entity', (p) => {
+      const key = String(p.entity_id_self);
+      this.entities.delete(this._entityByUnique.get(key) ?? key);
+      this._entityByUnique.delete(key);
+    });
+    c.on('change_dimension', () => { this.entities.clear(); this._entityByUnique.clear(); });
+
     c.on('correct_player_move_prediction', (p) => {
       if (p.prediction_type === 'player' && this._isPlausibleCorrection(p.position)) {
         this._hasCorrection = true;
@@ -723,8 +835,15 @@ class Bot extends EventEmitter {
       this.health = Number(hp.current);
       const wasDead = this.dead;
       this.dead = this.health <= 0;
-      if (this.dead && !wasDead) this.emit('died');
+      if (this.dead && !wasDead) { this.effects.clear(); this.emit('died'); }
       else if (!this.dead && wasDead) this.emit('alive');
+    });
+
+    // Own potion effects (only for /status): a Map update per packet.
+    c.on('mob_effect', (p) => {
+      if (!this._same(p.runtime_entity_id, this.runtimeId)) return;
+      if (p.event_id === 'remove') this.effects.delete(Number(p.effect_id));
+      else this.effects.set(Number(p.effect_id), { amp: Number(p.amplifier) || 0, until: Number(p.duration) > 0 ? Date.now() + Number(p.duration) * 50 : null });
     });
 
     // ── Containers / inventory (GUI tracking - reference client.js) ──
@@ -911,6 +1030,9 @@ class Bot extends EventEmitter {
     this.dead = false;
     this._respawnInfo = null;
     this.openContainer = null;
+    this.entities = new Map();        // runtime id -> { runtimeId, type, pos } (mobs etc. the server told us about; /hit)
+    this._entityByUnique = new Map(); // remove_entity names the unique id
+    this.effects = new Map();         // own potion effects: effect id -> { amp, until (ms | null = no end) }  (/status)
     this._pendingFrames = [];
     this._nextRequestId = -1;
     this._lock = Promise.resolve();
@@ -998,4 +1120,10 @@ class Bot extends EventEmitter {
   }
 }
 
-module.exports = { Bot, isFatal };
+/** Distance from a point to a mob's hitbox (~0.6 wide, 1.8 tall, standing at `feet`). */
+function hitboxDistance(p, feet) {
+  const gap = (v, lo, hi) => (v < lo ? lo - v : v > hi ? v - hi : 0);
+  return Math.hypot(gap(p.x, feet.x - 0.3, feet.x + 0.3), gap(p.y, feet.y, feet.y + 1.8), gap(p.z, feet.z - 0.3, feet.z + 0.3));
+}
+
+module.exports = { Bot, isFatal, HIT };

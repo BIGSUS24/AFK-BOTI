@@ -9,7 +9,7 @@
  *   /leave                 leave the server
  *   /setlogchannel         this channel gets logs (Microsoft login links, transport swaps, errors)
  *   /guiclick action slot   GUI slot click / inventory item use
- *   /setguilog             all seasons' GUI info -> this channel;  /guilog on|off  toggles it
+ *   /setguilog             all seasons' GUI info -> this channel (hamesha ON, off ka option nahi)
  *   /refresh               bot mar gaya to respawn, GUI khula ho to close
  *   /removeseason name     delete a season (stops the bot)
  *   /seasons               dashboard: har season ka account, server, proxy, uptime + totals
@@ -18,7 +18,9 @@
  *   /sc run action x y z [block]   wahi action ABHI ek baar (chest/spawner access) - JSON me save nahi
  *   /sc del [sc]           saved sc delete (naam suggest hote hain)
  *   /onjoin add|list|del   join / reconnect ke baad apne aap: command, inventory item, GUI click (onjoin.js)
- *   /sync on|off|status [bots]  seasons ko jodo: ek ke channel ka command sab par chale (sync.js, save nahi hota)
+ *   /sync                  panel: bots chuno (dropdown) / All bots / Sync OFF - ek ke channel ka command sab synced par chale (sync.js, save nahi hota)
+ *   /status                bot ki poori status: username, server, proxy, uptime, potion, zinda/mara + mods ✅/❌
+ *   /hit [on|off]          auto-hit: har 1.5s left-click (paas ka mob maaro); dobara /hit = band. Card me Start/Stop button
  *
  * Chat bridge: whatever is typed in a season's channel goes to Minecraft through that
  * season's bot ("/cmd" = command, anything else = chat). In-game chat is mirrored back.
@@ -26,16 +28,17 @@
 
 const {
   Client, GatewayIntentBits, REST, Routes, SlashCommandBuilder, Events, MessageFlags,
-  ActionRowBuilder, StringSelectMenuBuilder,
+  ActionRowBuilder, StringSelectMenuBuilder, ModalBuilder, TextInputBuilder, TextInputStyle, ButtonBuilder, ButtonStyle,
 } = require('discord.js');
 const store = require('./store');
-const { Bot } = require('./bot');
+const { Bot, HIT } = require('./bot');
 const authSync = require('./auth_cache_sync');
 const { explain } = require('./explain');
 const gui = require('./gui');
 const sc = require('./sc');
 const { createSync } = require('./sync');
 const onjoin = require('./onjoin');
+const macro = require('./macro');
 const ui = require('./ui');
 const access = require('./access');
 const fs = require('fs');
@@ -64,7 +67,7 @@ const ONJOIN_SLOW_GAP_MS = Number(process.env.ONJOIN_GAP_MS) || 2 * 60 * 1000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ── Embed "boxes" (GUI log, bot log, important messages) ─────────────────────────────────────
-const COLORS = { gui: 0x5865F2, closed: 0x747F8D, ok: 0x57F287, warn: 0xFEE75C, error: 0xED4245, death: 0x992D22, login: 0xF1C40F, info: 0x5865F2 };
+const COLORS = { gui: 0x5865F2, closed: 0x747F8D, ok: 0x57F287, warn: 0xFEE75C, error: 0xED4245, death: 0x992D22, login: 0xF1C40F, info: 0x5865F2, macro: 0x9B59B6 };
 const fitText = (s, max = 3900) => { const t = String(s); return t.length > max ? `${t.slice(0, max - 14)}\n… (kat gaya)` : t; };
 /** { embed } item for the outbox (rendered as a coloured box). */
 function box({ color, title, description, fields, footer }) {
@@ -141,6 +144,7 @@ function buildCommands() {
       })
       .addStringOption(session),
     new SlashCommandBuilder().setName('leave').setDescription('Leave the server').addStringOption(session),
+    new SlashCommandBuilder().setName('reconnect').setDescription('Saved server + same proxy par wapas join (retry khatam ya /leave ke baad bhi)').addStringOption(session),
     new SlashCommandBuilder().setName('setlogchannel').setDescription('Send logs to this channel')
       .addChannelOption((o) => o.setName('channel').setDescription('Other channel (default: this one)').setRequired(false)),
     new SlashCommandBuilder().setName('guiclick')
@@ -151,10 +155,12 @@ function buildCommands() {
       .addStringOption(session),
     new SlashCommandBuilder().setName('setguilog').setDescription('Saare seasons ke bots ki GUI info is channel me aayegi')
       .addChannelOption((o) => o.setName('channel').setDescription('Other channel (default: this one)').setRequired(false)),
-    new SlashCommandBuilder().setName('guilog').setDescription('GUI info printing on/off')
-      .addStringOption((o) => o.setName('mode').setDescription('on / off').setRequired(true).addChoices({ name: 'on', value: 'on' }, { name: 'off', value: 'off' }))
-      .addStringOption((o) => o.setName('session').setDescription('Sirf is season ke liye (khali = saare seasons)').setRequired(false).setAutocomplete(true)),
     new SlashCommandBuilder().setName('refresh').setDescription('Bot mar gaya ho to respawn karo, aur khula GUI ho to close karo').addStringOption(session),
+    new SlashCommandBuilder().setName('status').setDescription('Is bot ki status: proxy, server, username, uptime, potion, zinda/mara + mods on/off').addStringOption(session),
+    new SlashCommandBuilder().setName('hit').setDescription('Auto-hit: har 1.5s left-click, paas ka mob maaro - dobara /hit = band')
+      .addStringOption((o) => o.setName('mode').setDescription('on / off (khali = ulta kar do: chal raha ho to band, band ho to shuru)').setRequired(false)
+        .addChoices({ name: 'on', value: 'on' }, { name: 'off', value: 'off' }))
+      .addStringOption(session),
     new SlashCommandBuilder().setName('removeseason').setDescription('Delete a season (the bot leaves first)').addStringOption(session),
     new SlashCommandBuilder().setName('seasons').setDescription('Dashboard: every season - account, server, proxy, uptime'),
     new SlashCommandBuilder().setName('sc').setDescription('Chat trigger: player + command save karo, game me bheje to bot action kare')
@@ -183,14 +189,34 @@ function buildCommands() {
         .addIntegerOption((o) => o.setName('gui').setDescription('GUI khulne ke baad is slot par click').setRequired(false).setMinValue(0).setMaxValue(255).setAutocomplete(true))
         .addStringOption((o) => o.setName('time').setDescription('Kitni der baad, jaise 3s (default 3s)').setRequired(false)))
       .addSubcommand((s) => s.setName('list').setDescription('Saved kaam dikhao'))
+      .addSubcommand((s) => s.setName('panel').setDescription('Buttons: kaunsa saved onjoin chalega chuno, ya onjoin off karo'))
       .addSubcommand((s) => s.setName('del').setDescription('Saved kaam delete karo')
         .addStringOption((o) => o.setName('step').setDescription('Kaunsa (suggestions)').setRequired(true).setAutocomplete(true))),
-    new SlashCommandBuilder().setName('sync').setDescription('Bots ko jodo: ek channel ka command sab synced bots par chale')
-      .addSubcommand((s) => s.setName('on').setDescription('Seasons ko sync group me jodo')
-        .addStringOption((o) => o.setName('bots').setDescription('Khali chhodo = list se tick karke chuno (ya all / bot1,bot2)').setRequired(false).setAutocomplete(true)))
-      .addSubcommand((s) => s.setName('off').setDescription('Sync band karo (saara ya kuch bots)')
-        .addStringOption((o) => o.setName('bots').setDescription('Sirf inhe hatao (khali = sab)').setRequired(false).setAutocomplete(true)))
-      .addSubcommand((s) => s.setName('status').setDescription('Abhi kaun se bots synced hain')),
+    new SlashCommandBuilder().setName('macro').setDescription('Macro: saved kaamon ki list - ek baar, loop me, inventory full par ya game chat se')
+      .addSubcommand((s) => s.setName('set').setDescription('Naya khali macro banao')
+        .addStringOption((o) => o.setName('name').setDescription('Macro ka naam (a-z, 0-9, _ -)').setRequired(true).setAutocomplete(true)))
+      .addSubcommand((s) => s.setName('add').setDescription('Macro me step jodo (har step ke beech apne aap 2s)')
+        .addStringOption((o) => o.setName('name').setDescription('Kis macro me (suggestions)').setRequired(true).setAutocomplete(true))
+        .addStringOption((o) => o.setName('action').setDescription('Kya karna hai').setRequired(true).addChoices(
+          { name: 'gui - khule GUI ka slot click', value: 'gui' },
+          { name: 'inv - inventory slot ka item use', value: 'inv' },
+          { name: 'putinv - inventory ka saman khule GUI me daalo', value: 'putinv' },
+          { name: 'rclick - block pe right-click', value: 'rclick' },
+          { name: 'cmd - command ya chat bhejo', value: 'cmd' },
+          { name: 'wait - ruko', value: 'wait' },
+          { name: 'close - GUI band karo', value: 'close' }))
+        .addStringOption((o) => o.setName('value').setDescription('gui/inv: slot · putinv: all/slot/item · rclick: x y z / aim · cmd: text · wait: 10s · close: -').setRequired(true).setAutocomplete(true))
+        .addStringOption((o) => o.setName('time').setDescription('Is step se pehle kitni der, jaise 3s (default 2s apne aap)').setRequired(false)))
+      .addSubcommand((s) => s.setName('show').setDescription('Macro ke steps dikhao')
+        .addStringOption((o) => o.setName('name').setDescription('Kaunsa macro (suggestions)').setRequired(true).setAutocomplete(true)))
+      .addSubcommand((s) => s.setName('list').setDescription('Is season ke saare macro'))
+      .addSubcommand((s) => s.setName('del').setDescription('Macro ka step, chat trigger ya poora macro delete karo')
+        .addStringOption((o) => o.setName('name').setDescription('Kaunsa macro (suggestions)').setRequired(true).setAutocomplete(true))
+        .addStringOption((o) => o.setName('step').setDescription('Kaunsa (suggestions)').setRequired(true).setAutocomplete(true)))
+      .addSubcommand((s) => s.setName('run').setDescription('Macro chalao - menu khulega: macro chuno, phir trigger (one time / full inv / loop / chat)'))
+      .addSubcommand((s) => s.setName('status').setDescription('Kaunsa macro chal raha hai, kis step par, triggers'))
+      .addSubcommand((s) => s.setName('stop').setDescription('Sab kuch roko: chalta macro, loop, inventory-full wait aur chat triggers')),
+    new SlashCommandBuilder().setName('sync').setDescription('Sync panel: kaun se bots jude hon (select karo), ek channel ka command sab synced bots par chale'),
   ].map((c) => c.toJSON());
 }
 
@@ -266,6 +292,7 @@ async function startDiscord() {
         const flushEmbeds = async () => { for (const group of ui.batches(embeds.splice(0))) await send({ embeds: group }); };
         for (const it of items) {                       // order preserved: text lines and boxes never reorder
           if (typeof it === 'string') { await flushEmbeds(); lines.push(it); }
+          else if (it.components) { await flushLines(); await flushEmbeds(); await send({ embeds: [it.embed], components: it.components }); }   // GUI box + click buttons (ek hi message)
           else { await flushLines(); embeds.push(it.embed); }
         }
         await flushLines(); await flushEmbeds();
@@ -330,6 +357,7 @@ async function startDiscord() {
     const parts = [`👤 ${st.account || 'login nahi'}`, `🖥️ ${sv ? `${sv.address}:${sv.port}` : 'server nahi'}`];
     if (sv?.proxy) parts.push(`🛰️ ${sv.proxy}`);
     parts.push(up !== null ? `⏱️ ${fmtDur(up)}` : `⚪ ${st.state}`);
+    if (sync.peers(name).length) parts.push('🔗 sync');
     return parts.join('  •  ');
   }
   /** Bot-log box in the log channel; dedupe=true -> identical text prints once per retry storm. */
@@ -353,10 +381,10 @@ async function startDiscord() {
   const lastGui = new Map();             // season -> { open, windowType, windowId, totalSlots, slots, closedAt? }
   const lastGuiAnnouncedAt = new Map();  // season -> ms of last auto-printed GUI contents (dedupe vs /guiclick follow-up)
 
-  const guiCfg = () => { data.guiLog ||= { channelId: null, enabled: true, seasons: {} }; data.guiLog.seasons ||= {}; return data.guiLog; };
-  const guiOn = (name) => { const g = guiCfg(); return !!g.channelId && (g.seasons[name] ?? g.enabled); };
+  const guiCfg = () => { data.guiLog ||= { channelId: null }; return data.guiLog; };
+  const guiOn = () => !!guiCfg().channelId;                         // /setguilog ho gaya = GUI log hamesha ON (off ka option nahi)
   function guiPrint(name, item) {
-    if (!guiOn(name)) return false;
+    if (!guiOn()) return false;
     queueTo(guiCfg().channelId, item);
     return true;
   }
@@ -471,11 +499,17 @@ async function startDiscord() {
   const onjoinHistory = new Map();               // season -> haal ke runs ka time (loop guard)
   const cancelOnjoin = (name) => onjoinRun.set(name, (onjoinRun.get(name) || 0) + 1);
 
+  const onjoinActive = new Map();                // season -> chal rahe /onjoin runs (macro inke baad shuru hota hai)
   async function runOnjoin(name) {
+    onjoinActive.set(name, (onjoinActive.get(name) || 0) + 1);
+    try { await runOnjoinSteps(name); } finally { onjoinActive.set(name, onjoinActive.get(name) - 1); }
+  }
+
+  async function runOnjoinSteps(name) {
     cancelOnjoin(name);
     const run = onjoinRun.get(name);
     const bot = bots.get(name);
-    const steps = onjoin.forSeason(name);
+    const steps = onjoin.activeSteps(name);
     if (!steps.length) return;
     const ch = sessionOf(name)?.channelId;
     const alive = () => onjoinRun.get(name) === run && bots.get(name) === bot && bot.connected;
@@ -505,13 +539,73 @@ async function startDiscord() {
     }
   }
 
-  const onjoinText = (name) => onjoin.forSeason(name).map((s, k) => `**${k + 1}.** \`${onjoin.describe(s).replace(/`/g, "'")}\``).join('\n') || '_koi kaam nahi_';
+  const onjoinText = (name) => {
+    const marked = onjoin.getMode(name) !== 'all';             // 'use' se chuna gaya ho to har kaam par 🟢 ON / 🔴 OFF
+    return onjoin.forSeason(name).map((s, k) => `${marked ? (onjoin.isActive(name, s.id) ? '🟢 ' : '🔴 ') : ''}**${k + 1}.** \`${onjoin.describe(s).replace(/`/g, "'")}\``).join('\n') || '_koi kaam nahi_';
+  };
+
+  /** /onjoin use: saved kaamon ke buttons (🟢 chalu / 🔴 band) + Onjoin OFF + OFF for all bots. */
+  function onjoinPanel(name, notice) {
+    const steps = onjoin.forSeason(name);
+    const mode = onjoin.getMode(name);
+    const clip = (t, n) => (t.length > n ? `${t.slice(0, n - 1)}…` : t);
+    const state = !steps.length ? '⚪ Koi onjoin saved nahi - pehle `/onjoin add` karo.'
+      : mode === 'off' ? '🔴 **Onjoin OFF** — join par kuchh nahi chalega. Koi kaam chuno ya naya `/onjoin add` karo.'
+      : mode === 'one' ? '🟢 **Ek onjoin ON** — agle join / reconnect par sirf wahi chalega.'
+      : '🟢 **Sab ON** (purana tarika) — saare saved kaam chalte hain. Ek chuno to sirf wahi chalega.';
+    const lines = steps.map((s, k) => `${onjoin.isActive(name, s.id) ? '🟢' : '🔴'} **${k + 1}.** \`${onjoin.describe(s).replace(/`/g, "'")}\``);
+    const embed = {
+      title: `⚙️ /onjoin — ${name}`,
+      color: !steps.length ? COLORS.warn : mode === 'off' ? COLORS.error : COLORS.ok,
+      description: [notice, state, lines.join('\n')].filter(Boolean).join('\n\n'),
+      footer: { text: 'Kaam par click = wahi ON (baaki OFF) · naya /onjoin add ho to off ke baad wahi use hoga' },
+      timestamp: new Date().toISOString(),
+    };
+    const components = [];
+    for (let r = 0; r < steps.length; r += 5) {
+      components.push(new ActionRowBuilder().addComponents(steps.slice(r, r + 5).map((s, k) => new ButtonBuilder()
+        .setCustomId(`oj:pick:${name}:${s.id}`).setLabel(clip(`${r + k + 1}. ${onjoin.describe(s)}`, 80))
+        .setStyle(onjoin.isActive(name, s.id) ? ButtonStyle.Success : ButtonStyle.Danger))));
+    }
+    components.push(new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId(`oj:off:${name}`).setLabel('Onjoin OFF').setEmoji('⏹️').setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder().setCustomId('oj:alloff:-').setLabel('OFF — all bots').setEmoji('🛑').setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder().setCustomId(`oj:show:${name}`).setLabel('Refresh').setEmoji('🔄').setStyle(ButtonStyle.Secondary),
+    ));
+    return { embeds: [embed], components };
+  }
+
+  /** Panel buttons (customId `oj:pick:<season>:<id>` | `oj:off:<season>` | `oj:alloff:-` | `oj:show:<season>`). Sirf is bot ka kaam; "all bots" ke siva. */
+  async function handleOnjoinPanel(i) {
+    if (!hasRole(i)) return reply(i, '⛔ You need the control role to use this bot. (Control role chahiye - admin se role maango.)');
+    const parts = String(i.customId).split(':');
+    const act = parts[1];
+    const id = act === 'pick' ? parts[parts.length - 1] : null;
+    const name = act === 'pick' ? parts.slice(2, -1).join(':') : parts.slice(2).join(':');
+    if (act === 'alloff') {
+      const here = seasonOfChannel(i.channelId);
+      for (const n of bots.keys()) { onjoin.setOff(n); cancelOnjoin(n); }
+      return i.update(here && bots.has(here) ? onjoinPanel(here, `🛑 **Sab bots** ka onjoin OFF kiya (${bots.size}).`) : { content: `🛑 Sab bots ka onjoin OFF kiya (${bots.size}).`, embeds: [], components: [] });
+    }
+    if (!bots.has(name)) return i.update({ content: `❌ Season **${name}** ab nahi hai.`, embeds: [], components: [] });
+    let notice;
+    if (act === 'pick') {
+      if (onjoin.getMode(name) === 'one' && onjoin.selectedId(name) === id) notice = 'ℹ️ Ye pehle se ON hai.';
+      else if (!onjoin.setOne(name, id)) notice = '⚠️ Ye kaam ab saved nahi hai (delete ho gaya) - list refresh ki.';
+      else { cancelOnjoin(name); notice = '✅ ON kiya - agle join / reconnect par chalega.'; }
+    } else if (act === 'off') {
+      onjoin.setOff(name); cancelOnjoin(name);
+      notice = '⏹️ Onjoin OFF kiya.';
+    }
+    return i.update(onjoinPanel(name, notice));
+  }
 
   function handleOnjoin(i) {
     const sn = seasonOfChannel(i.channelId);
     if (!sn || !bots.has(sn)) return reply(i, '❌ `/onjoin` kisi season ke channel me chalao.');
     const sub = i.options.getSubcommand();
     const peers = peersFor(i);
+    if (sub === 'panel') return i.reply(onjoinPanel(sn));
     if (sub === 'list') {
       const all = [sn, ...peers].map((n) => `__**${n}**__\n${onjoinText(n)}`).join('\n\n');
       return i.reply(`⚙️ Join ke baad (upar se neeche, \`time\` pichhle kaam ke baad):\n\n${all}`);
@@ -547,6 +641,232 @@ async function startDiscord() {
     return i.reply(`✅ **${sn}**: kaam **${r.count}** saved - \`${onjoin.describe(v.step).replace(/`/g, "'")}\`\nAgle join / reconnect se chalega.\n\n${onjoinText(sn)}${syncNote(copied, failed)}`);
   }
 
+  // ── /macro ───────────────────────────────────────────────────────────────────
+  /** Macro ke saare auto-messages log channel me (set na ho to season ke channel me). */
+  const macroSay = (season, level, title, text) => {
+    queueTo(data.logChannelId || sessionOf(season)?.channelId, box({ color: COLORS.macro, title, description: text }));   // macro ke saare logs purple (icon = ok / warn / error)
+  };
+  const macroRunner = macro.createRunner({
+    getBot: (n) => bots.get(n),
+    canStart: (n) => !(onjoinActive.get(n) > 0),
+    say: macroSay,
+  });
+  const macroLines = (season, name) => {
+    const m = macro.get(season, name);
+    if (!m) return '_macro nahi mila_';
+    const steps = m.steps.map((s, k) => `**${k + 1}.** \`${macro.describe(s).replace(/`/g, "'")}\``).join('\n') || '_abhi koi step nahi_';
+    const trig = m.trigger ? `\n🔔 chat: **${m.trigger.user}** → \`${m.trigger.cmd}\` ${m.trigger.paused ? '(⏸️ paused)' : '(active)'}` : '';
+    return `${steps}${trig}`;
+  };
+  function macroStatusText(n) {
+    const st = macroRunner.status(n);
+    const t = st.task;
+    const lines = [];
+    if (t) {
+      const mode = { once: 'ek baar', chat: 'chat trigger', every: `har ${fmtDur(t.everyMs)}`, full: 'inventory full par' }[t.mode] || t.mode;
+      const where = {
+        running: `step **${t.stepIdx}/${t.total}** · \`${t.stepText}\``,
+        sleeping: `agla round ${t.nextAt ? `**${Math.max(0, Math.ceil((t.nextAt - Date.now()) / 1000))}s** me` : 'jaldi'}`,
+        'waiting-full': 'inventory full hone ka intezaar',
+        'waiting-onjoin': '`/onjoin` chal raha hai - uske baad shuru hoga',
+      }[t.phase] || t.phase;
+      lines.push(`▶️ **${t.name}** (${mode}${t.by ? ` · ${t.by}` : ''}) — round **${t.round}** · ok **${t.ok}** · GUI-restart **${t.restarts}**`);
+      lines.push(`📍 ${where}`);
+      lines.push(`⏱️ chal raha: ${fmtDur(Date.now() - t.since)}${t.lastText ? ` · pichhla round: ${t.lastText}` : ''}`);
+    } else lines.push('💤 Abhi koi macro nahi chal raha.');
+    for (const g of st.triggers) lines.push(`🔔 \`${g.name}\` ← **${g.user}**: \`${g.cmd}\` ${g.paused ? '(⏸️ paused - `/macro run` menu → In-game chat se dobara chalu)' : '(active)'}`);
+    return lines.join('\n');
+  }
+
+  function handleMacro(i) {
+    const sn = seasonOfChannel(i.channelId);
+    if (!sn || !bots.has(sn)) return reply(i, '❌ `/macro` kisi season ke channel me chalao.');
+    const sub = i.options.getSubcommand();
+    const peers = peersFor(i);
+    const nameOpt = () => macro.cleanName(i.options.getString('name', true));
+    const need = (n) => (macro.get(sn, n) ? null : reply(i, `❌ Macro **${n}** nahi mila - \`/macro set name:${n}\` se banao (ya \`/macro list\`).`));
+
+    if (sub === 'list') {
+      const row = (n) => {
+        const ms = macro.names(n).map((m) => { const g = macro.get(n, m); return `• **${m}** — ${g.steps.length} step${g.trigger ? ` · 🔔 ${g.trigger.user}: ${g.trigger.cmd}${g.trigger.paused ? ' ⏸️' : ''}` : ''}`; });
+        return `__**${n}**__\n${ms.join('\n') || '_koi macro nahi_'}`;
+      };
+      return i.reply(`📋 Macros:\n\n${[sn, ...peers].map(row).join('\n\n')}`);
+    }
+    if (sub === 'status') return i.reply(`📊 Macro status:\n\n${[sn, ...peers].map((n) => `__**${n}**__\n${macroStatusText(n)}`).join('\n\n')}`);
+    if (sub === 'stop') {
+      const out = [];
+      for (const n of [sn, ...peers]) {
+        const r = macroRunner.stop(n);
+        const bits = [];
+        if (r.task) bits.push(`macro **${r.task.name}** roka (round ${r.task.round}, ok ${r.task.ok})`);
+        if (r.triggers) bits.push(`${r.triggers} chat trigger pause`);
+        out.push(`**${n}**: ${bits.join(' · ') || 'kuchh chal nahi raha tha'}`);
+        if (n !== sn) syncLine(n, sn, '`/macro stop` - sab roka');
+      }
+      return i.reply(`⏹️ ${out.join('\n')}`);
+    }
+
+    if (sub === 'set') {
+      const name = nameOpt();
+      const r = macro.create(sn, name);
+      if (!r.ok) return reply(i, r.error);
+      const copied = [];
+      for (const n of peers) { if (macro.create(n, name).ok) { copied.push(n); syncLine(n, sn, `\`/macro set ${name}\``); } }
+      return i.reply(`${r.created ? '✅ Macro' : 'ℹ️ Macro pehle se hai:'} **${name}**${r.created ? ' ban gaya (khali)' : ''}.\nAb step jodo: \`/macro add name:${name} action:gui value:2\`\n\n${macroLines(sn, name)}${syncNote(copied, [])}`);
+    }
+    if (sub === 'run') return openMacroPanel(i, sn);
+    const name = nameOpt();
+    if (sub === 'show') return need(name) || i.reply(`📋 Macro **${name}** (upar se neeche, har step ke beech apne aap 2s):\n\n${macroLines(sn, name)}`);
+    if (sub === 'add') {
+      if (need(name)) return null;
+      const v = macro.validateStep({ action: i.options.getString('action', true), value: i.options.getString('value', true), time: i.options.getString('time') });
+      if (!v.ok) return reply(i, v.error);
+      const r = macro.addStep(sn, name, v.step);
+      if (!r.ok) return reply(i, r.error);
+      const copied = []; const failed = [];
+      for (const n of peers) {
+        macro.create(n, name);
+        const pr = macro.addStep(n, name, v.step);
+        if (!pr.ok) { failed.push(`${n} (${pr.error.replace(/^❌ /, '')})`); continue; }
+        copied.push(n);
+        syncLine(n, sn, `\`/macro add ${name}\` - ${macro.describe(v.step)} (saved)`);
+      }
+      return i.reply(`✅ **${name}**: step **${r.count}** saved - \`${macro.describe(v.step).replace(/`/g, "'")}\`\n\n${macroLines(sn, name)}${syncNote(copied, failed)}`);
+    }
+    if (sub === 'del') {
+      if (need(name)) return null;
+      const step = String(i.options.getString('step', true)).trim();
+      const m = macro.get(sn, name);
+      let what = '';
+      const cleared = [];
+      if (step === '*') {
+        what = `poora macro **${name}**`;
+        for (const n of [sn, ...peers]) {
+          if (macroRunner.status(n).task?.name === name) macroRunner.halt(n);
+          if (macro.removeMacro(n, name) && n !== sn) { cleared.push(n); syncLine(n, sn, `\`/macro del ${name}\` - poora macro`); }
+        }
+      } else if (step === 'trigger') {
+        if (!m.trigger) return reply(i, 'ℹ️ Is macro ka koi chat trigger nahi.');
+        what = `chat trigger (${m.trigger.user}: ${m.trigger.cmd})`;
+        for (const n of [sn, ...peers]) if (macro.get(n, name)?.trigger && macro.setTrigger(n, name, null) && n !== sn) { cleared.push(n); syncLine(n, sn, `\`/macro del ${name}\` - chat trigger`); }
+      } else {
+        const gone = macro.removeStep(sn, name, step);
+        if (!gone) return reply(i, '❌ Ye step nahi mila - `step` ke suggestions me se chuno.');
+        what = `step \`${macro.describe(gone).replace(/`/g, "'")}\``;
+        for (const n of peers) if (macro.removeStep(n, name, gone)) { cleared.push(n); syncLine(n, sn, `\`/macro del ${name}\` - ${macro.describe(gone)}`); }
+      }
+      const note = cleared.length ? `\n🔗 sync: ${cleared.join(', ')} se bhi delete kiya` : '';
+      return i.reply(`🗑️ **${sn}**: ${what} delete hua.${macro.get(sn, name) ? `\n\n${macroLines(sn, name)}` : ''}${note}`);
+    }
+
+  }
+
+  // ── /macro run: menu (macro chuno -> trigger chuno) ──────────────────────────
+  const MACRO_WHEN = [
+    { value: 'once', label: '▶️ One time', description: 'Ek baar chalao' },
+    { value: 'full', label: '🎒 After full inventory', description: 'Inventory full hote hi chalao' },
+    { value: 'loop', label: '🔁 Loop', description: 'Har kitne delay par dobara - delay puchhunga' },
+    { value: 'chat', label: '💬 In-game chat', description: 'Game chat me player ka command aane par - player + cmd puchhunga' },
+  ];
+  /** Menu ka message: row 1 = macro ka naam, row 2 (macro chunne ke baad) = trigger. */
+  function macroPanel(sn, selected, notice) {
+    const names = macro.names(sn).slice(0, 25);
+    const pick = new StringSelectMenuBuilder().setCustomId('macro:name').setPlaceholder('1) Macro chuno')
+      .addOptions(names.map((n) => {
+        const g = macro.get(sn, n);
+        return { label: n.slice(0, 100), value: n, description: `${g.steps.length} step${g.trigger ? ` · 🔔 ${g.trigger.user}: ${g.trigger.cmd}${g.trigger.paused ? ' ⏸️' : ''}` : ''}`.slice(0, 100), default: n === selected };
+      }));
+    const rows = [new ActionRowBuilder().addComponents(pick)];
+    if (selected && macro.get(sn, selected)) {
+      rows.push(new ActionRowBuilder().addComponents(
+        new StringSelectMenuBuilder().setCustomId(`macro:when:${selected}`).setPlaceholder('2) Trigger chuno').addOptions(MACRO_WHEN)));
+    }
+    const head = selected ? `▶️ **${sn}** · macro **${selected}**:\n${macroLines(sn, selected)}\n\nAb neeche **trigger** chuno.` : `▶️ **${sn}**: pehle neeche se **macro** chuno, phir trigger.`;
+    return { content: `${notice ? `${notice}\n\n` : ''}${head}${macro.names(sn).length > 25 ? '\n_List me sirf 25 macro aate hain._' : ''}`, components: rows };
+  }
+  function openMacroPanel(i, sn) {
+    if (!macro.names(sn).length) return reply(i, `❌ **${sn}** me koi macro nahi - pehle \`/macro set name:try\` aur \`/macro add\`.`);
+    return i.reply({ ...macroPanel(sn), flags: EPHEMERAL });
+  }
+
+  /** macro ek baar / loop / full shuru karo (sn + online synced saathi). @returns {{error}|{text}} */
+  function macroStart(sn, name, opts, peers) {
+    if (!macro.get(sn, name)) return { error: `❌ Macro **${name}** nahi mila - \`/macro set name:${name}\` se banao (ya \`/macro list\`).` };
+    if (!bots.get(sn).isOnline()) return { error: `❌ **${sn}** online nahi hai - pehle \`/join\`.` };
+    const r = macroRunner.start(sn, name, opts);
+    if (!r.ok) return { error: `❌ ${r.error}.` };
+    const label = { once: 'ek baar', every: `har ${fmtDur(opts.everyMs)} par (round khatam hone ke baad)`, full: 'inventory full hote hi' }[opts.mode];
+    const what = `\`/macro run ${name}\` - ${label}`;
+    const note = fanOut(sn, peers, what, (n) => { const pr = macroRunner.start(n, name, opts); if (!pr.ok) throw new Error(pr.error); });
+    return { text: `▶️ **${sn}**: macro **${name}** shuru (${label}). Result / errors **${data.logChannelId ? 'log channel' : 'is channel'}** me aayenge. Rokne ke liye \`/macro stop\`.${note}` };
+  }
+  /** In-game chat trigger save karo (sn + saathi jinke paas ye macro hai). */
+  function macroChatTrigger(sn, name, user, cmd, peers) {
+    const copied = []; const skipped = [];
+    for (const n of [sn, ...peers]) {
+      if (!macro.get(n, name)) { skipped.push(`${n} (macro nahi)`); continue; }
+      macro.setTrigger(n, name, { user, cmd, paused: false });
+      if (n !== sn) { copied.push(n); syncLine(n, sn, `\`/macro run ${name}\` - chat trigger **${user}**: \`${cmd}\``); }
+    }
+    return `🔔 Chat trigger saved: jab **${user}** game chat me exactly \`${cmd}\` likhega, **${sn}** macro **${name}** chalayega (restart ke baad bhi). Rokne ke liye \`/macro stop\`.${syncNote(copied, skipped)}`;
+  }
+
+  /** Menu / pop-up form ke jawab (customId `macro:...`). */
+  async function handleMacroUi(i) {
+    if (!hasRole(i)) return reply(i, '⛔ You need the control role to use this bot. (Control role chahiye - admin se role maango.)');
+    const sn = seasonOfChannel(i.channelId);
+    if (!sn || !bots.has(sn)) return reply(i, '❌ `/macro` kisi season ke channel me chalao.');
+    const peers = syncPeers(sn);
+    const [, kind, ...rest] = String(i.customId).split(':');
+    const name = macro.cleanName(rest.join(':'));
+
+    if (i.isStringSelectMenu?.()) {
+      if (kind === 'name') {
+        const picked = macro.cleanName(i.values[0]);
+        if (!macro.get(sn, picked)) return i.update(macroPanel(sn, null, `❌ Macro **${picked}** ab nahi hai.`));
+        return i.update(macroPanel(sn, picked));
+      }
+      if (kind !== 'when') return null;
+      const when = i.values[0];
+      if (!macro.get(sn, name)) return i.update(macroPanel(sn, null, `❌ Macro **${name}** ab nahi hai.`));
+      if (when === 'once' || when === 'full') {
+        const r = macroStart(sn, name, { mode: when }, peers);
+        if (r.error) return i.update(macroPanel(sn, name, r.error));
+        return i.update({ content: r.text, components: [] });
+      }
+      if (when === 'loop') {
+        return i.showModal(new ModalBuilder().setCustomId(`macro:loop:${name}`).setTitle(`Loop - ${name}`.slice(0, 45)).addComponents(
+          new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('delay').setLabel('Loop delay (5s, 30s, 1m - kam se kam 2s)').setStyle(TextInputStyle.Short).setPlaceholder('5s').setRequired(true).setMaxLength(10))));
+      }
+      if (when === 'chat') {
+        return i.showModal(new ModalBuilder().setCustomId(`macro:chat:${name}`).setTitle(`In-game chat - ${name}`.slice(0, 45)).addComponents(
+          new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('user').setLabel('Player ka naam (game me)').setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(32)),
+          new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('cmd').setLabel('Command (jo wo chat me likhega)').setStyle(TextInputStyle.Short).setPlaceholder('dump').setRequired(true).setMaxLength(100))));
+      }
+      return null;
+    }
+
+    if (i.isModalSubmit?.()) {
+      if (!macro.get(sn, name)) return reply(i, `❌ Macro **${name}** nahi mila.`);
+      if (kind === 'loop') {
+        const sec = macro.secs(i.fields.getTextInputValue('delay'));
+        if (sec === undefined || sec === null || sec < 2) return reply(i, '❌ Delay aise likho: `5s`, `30s`, `1m` (kam se kam 2s).');
+        const r = macroStart(sn, name, { mode: 'every', everyMs: Math.round(sec * 1000) }, peers);
+        return r.error ? reply(i, r.error) : i.reply(r.text);
+      }
+      if (kind === 'chat') {
+        const user = String(i.fields.getTextInputValue('user') || '').trim();
+        const cmd = String(i.fields.getTextInputValue('cmd') || '').trim();
+        if (!user || !cmd) return reply(i, '❌ Player aur command dono likho.');
+        if (/\s/.test(user)) return reply(i, '❌ Player ka naam bina space ke likho.');
+        if (cmd.length > 100 || /[\u0000-\u001f]/.test(cmd)) return reply(i, '❌ `cmd` ek line ka, max 100 characters.');
+        return i.reply(macroChatTrigger(sn, name, user, cmd, peers));
+      }
+    }
+    return null;
+  }
+
   // ── Bots ─────────────────────────────────────────────────────────────────────
   function spawnBot(name) {
     authSync.restoreFromEnv(name);                          // Microsoft login env var se wapas (agar set hai)
@@ -560,8 +880,9 @@ async function startDiscord() {
     });
     bot.on('chat', (c) => push(chan(), formatChat(c)));       // game chat plain
     bot.on('chat', (c) => handleSc(name, bot, c));           // /sc: configured player + exact command -> action
+    bot.on('chat', (c) => { try { macroRunner.onChat(name, bot, c); } catch (e) { console.warn(`[Macro:${name}] chat trigger: ${e.message}`); } });   // /macro run -> In-game chat
 
-    // GUI info: lastGui hamesha updated rehta hai (suggestions ke liye); print sirf /setguilog + /guilog on par
+    // GUI info: lastGui hamesha updated rehta hai (suggestions ke liye); print sirf /setguilog ke baad (hamesha ON)
     let contentAnnounced = false;
     bot.on('containerOpen', (oc) => {
       contentAnnounced = false;
@@ -573,9 +894,15 @@ async function startDiscord() {
       lastGui.set(name, { ...prev, open: true, totalSlots: (slots || []).length, slots: items });
       if (contentAnnounced) return;                             // sirf pehla full dump; baad ke single-slot updates nahi
       contentAnnounced = true;
-      if (guiOn(name)) lastGuiAnnouncedAt.set(name, Date.now());
+      if (guiOn()) lastGuiAnnouncedAt.set(name, Date.now());
       guiPrint(name, guiBox(name, 'GUI opened', lastGui.get(name)));
-      if (guiOn(name) && chan() && chan() !== guiCfg().channelId) queueTo(chan(), `🪟 GUI opened — slots <#${guiCfg().channelId}> me dekho.`);
+      const gch = guiCfg().channelId;
+      const differs = guiOn() && chan() && chan() !== gch;
+      const line = differs ? `GUI opened — slots <#${gch}> me dekho.` : `GUI opened — **${name}**`;
+      const busy = (onjoinActive.get(name) || 0) > 0 || !!macroRunner.status(name).task;                  // /onjoin / macro chal raha ho to buttons nahi (unka apna click chal raha hota hai)
+      const panel = guiOn() && chan() && !busy ? guiPanel(name, lastGui.get(name), line) : null;      // wahi blue box + slot-naam ke buttons (ek message)
+      if (panel) queueTo(chan(), panel);
+      else if (differs) queueTo(chan(), `🪟 ${line}`);
     });
     bot.on('containerClose', () => {
       const prev = lastGui.get(name);
@@ -600,17 +927,21 @@ async function startDiscord() {
       }));
     });
     bot.on('spawn', () => { runOnjoin(name).catch((e) => console.warn(`[OnJoin:${name}] ${e.message}`)); });
+    bot.on('spawn', () => { if (bot.autoHit?.on) sendLog(box({ color: COLORS.ok, title: `🗡️ ${name} — Auto-hit chalu`, description: `Join ke baad phir se maar raha hai (har **${HIT.everyMs / 1000}s**). Band: \`/hit off\``, footer: ctxLine(name) })); });
+    if (sessionOf(name)?.hit) bot.setAutoHit(true);           // /hit on tha (restart se pehle) - wapas chalu
     bot.on('died', () => important(name, { color: COLORS.death, title: `💀 ${name} mar gaya`, description: 'Respawn handshake chal raha hai, na ho to `/refresh`.' }));
     bot.on('alive', () => queueTo(chan(), box({ color: COLORS.ok, title: `🟢 ${name} wapas zinda` })));
     bot.on('down', (r) => {
       cancelOnjoin(name);
+      const mname = macroRunner.status(name).task?.name;
+      if (macroRunner.halt(name)) macroSay(name, 'warn', `⏹️ /macro ${mname} — ${name}`, 'Bot disconnect ho gaya - macro roka gaya. Rejoin ke baad apne aap nahi chalega, dobara `/macro run` karo.');
       const up = endSession(name);
       important(name, { color: COLORS.warn, title: `🟠 ${name} disconnected`, description: `${clean(r)}${up !== null ? `\n⏱️ Session uptime: **${fmtDur(up)}**` : ''}`, once: true, alsoLog: false });
     });
     bot.on('gaveup', (r) => {
       if (sessionOf(name)) { sessionOf(name).online = false; persist(); }
       const up = endSession(name);
-      important(name, { color: COLORS.error, title: `🔴 ${name} - band`, description: `${clean(r)}${up !== null ? `\n⏱️ Last session uptime: **${fmtDur(up)}**` : ''}` });
+      important(name, { color: COLORS.error, title: `🔴 ${name} - band`, description: `${clean(r)}${up !== null ? `\n⏱️ Last session uptime: **${fmtDur(up)}**` : ''}\n🔁 Dobara join: \`/reconnect\` (same server + proxy)` });
     });
 
     // Same-account safety: ek Microsoft account = ek season (live ya saved, dono check hote hain).
@@ -628,7 +959,7 @@ async function startDiscord() {
 
   const cancelPendingJoin = (name) => { clearTimeout(pendingJoins.get(name)); pendingJoins.delete(name); };
 
-  async function joinSession(name, address, port, proxyId = null) {
+  async function joinSession(name, address, port, proxyId = null, opts = {}) {
     cancelPendingJoin(name);                                    // naya join purane queued join ko hata deta hai
     cancelOnjoin(name);
     onjoinHistory.delete(name);                                 // user ne khud join kiya - loop guard naya
@@ -639,7 +970,7 @@ async function startDiscord() {
     s.online = true;
     persist();
     try {
-      await bot.join(address, port, proxy ? proxy.link : null);
+      await bot.join(address, port, proxy ? proxy.link : null, opts);
     } catch (e) {
       if (e.code === 'CONNECT_ABORTED') return;                 // superseded by a newer /join or /leave
       s.online = false; persist();
@@ -654,7 +985,7 @@ async function startDiscord() {
         body = `${x.emoji} ${x.title}\n💡 ${x.hint}\n🧾 ${clip(e, 200)}`;
       }
       important(name, { color: COLORS.error, title: `❌ ${name} - join fail${e.code === 'ALL_CYCLES_FAILED' ? ' (saare cycles khatam)' : ''}`,
-        description: `\`${address}:${port}\`\n${body}`, once: true });
+        description: `\`${address}:${port}\`\n${body}\n🔁 Dobara try: \`/reconnect\` (same server + proxy, manual - ek try)`, once: true });
     }
   }
 
@@ -709,59 +1040,112 @@ async function startDiscord() {
     return syncNote(ran, skipped);
   }
 
+  const RECONNECT_ONCE = { cycles: 1 };      // /reconnect = sirf ek try (RakNet + NetherNet ek-ek baar), apne aap dobara nahi
+  /** /reconnect: bot ka saved server + saved proxy. @returns {{address,port,proxy}|{skip}} */
+  function reconnectPlan(n) {
+    const sv = sessionOf(n)?.server;
+    if (!sv?.address) return { skip: 'koi saved server nahi - pehle `/join`' };
+    if (bots.get(n).isOnline()) return { skip: 'already online' };
+    const proxy = sv.proxy ? PROXIES.find((p) => p.id === sv.proxy) : null;
+    if (sv.proxy && !proxy) return { skip: `saved proxy \`${sv.proxy}\` proxies.json me nahi (direct join se IP dikh jata) - \`/join\` se proxy chuno` };
+    return { address: sv.address, port: sv.port, proxy };
+  }
+  const reconnectWhere = (pl) => `\`${pl.address}:${pl.port}\` ${pl.proxy ? `via proxy **${proxyLabel(pl.proxy)}**` : '(direct, bina proxy)'}`;
+  /** Synced /reconnect: har saathi apne saved server + proxy par (ek-ek karke, gap ke saath). */
+  function syncReconnect(origin, peers) {
+    const ran = []; const skipped = [];
+    for (const n of peers) {
+      const pl = reconnectPlan(n);
+      if (pl.skip) { skipped.push(`${n} (${pl.skip.replace(/`/g, '')})`); queueTo(chanOf(n), `🔗 sync: **${origin}** se /reconnect - **skip**: ${pl.skip}.`); continue; }
+      ran.push(n);
+      syncLine(n, origin, `\`/reconnect\` → ${reconnectWhere(pl)}`);
+      cancelPendingJoin(n);
+      pendingJoins.set(n, setTimeout(() => {
+        if (!bots.has(n)) return;
+        joinSession(n, pl.address, pl.port, pl.proxy?.id || null, RECONNECT_ONCE).catch((e) => console.warn(`[Sync:${n}] reconnect: ${e.message}`));
+      }, ran.length * SYNC_JOIN_GAP_MS));
+    }
+    return syncNote(ran, skipped);
+  }
+
+  /** Sync ON ho to command-reply ke neeche chhota tag: kin bots par chalega (galti se dusre bot par na chale). */
+  const SYNC_CMDS = new Set(['join', 'leave', 'reconnect', 'guiclick', 'refresh', 'sc', 'onjoin', 'macro', 'hit']);
+  function syncTag(i) {
+    const cmd = i.commandName || (String(i.customId || '').startsWith('macro:') ? 'macro' : null);
+    if (!SYNC_CMDS.has(cmd)) return null;
+    const name = store.sessionForChannel(data, i.channelId);
+    const peers = syncPeers(name);
+    if (!peers.length) return null;
+    let only = null;
+    try { only = i.options?.getString?.('session'); } catch { /* option nahi */ }
+    return only ? `🔗 SYNC ON hai - par session: diya, isliye sirf ${only} par chala` : `🔗 SYNC ON · ${[name, ...peers].join(', ')} sab par chalega`;
+  }
+  const withTag = (payload, tag) => {
+    if (!tag || !payload?.embeds?.length) return payload;
+    const embeds = payload.embeds.map((e, k) => (k === payload.embeds.length - 1 && !e.footer ? { ...e, footer: { text: tag } } : e));
+    return { ...payload, embeds };
+  };
+
   const syncMembers = () => sync.list().map((n) => `${bots.get(n)?.isOnline() ? '🟢' : '⚪'} **${n}**`).join(', ');
   /** Jin channels se command nahi aaya unhe bhi batao. */
   const tellSync = (i, list, text) => { for (const n of list) if (chanOf(n) !== i.channelId) queueTo(chanOf(n), text); };
   function announceSyncOn(i, group) {
     tellSync(i, group, `🔗 Sync **ON**: ${group.join(', ')} - yahan ka command in sab par chalega.`);
-    return `🔗 Sync **ON**: ${syncMembers()}\nInme se kisi ke channel me \`/join\` \`/leave\` \`/guiclick\` \`/refresh\` \`/sc set\` \`/sc run\` \`/sc del\` \`/onjoin\` ya message likho to sab par chalega. Sirf ek bot ke liye \`session:\` option do. Restart par sync band ho jata hai.`;
+    return '✅ Sync **ON** ho gaya.';
   }
 
-  /** Multi-select dropdown: ek saath kai bots tick karo. `ticked` = pehle se chune hue. */
-  function syncMenu(i, names, ticked) {
-    const chosen = new Set([...sync.list(), ...ticked]);
-    const shown = [...names].sort((a, b) => chosen.has(b) - chosen.has(a)).slice(0, 25);    // Discord: max 25
-    const menu = new StringSelectMenuBuilder().setCustomId('sync:pick').setPlaceholder('Bots chuno (2 ya zyada)')
-      .setMinValues(1).setMaxValues(shown.length)
-      .addOptions(shown.map((n) => ({ label: n, value: n, description: bots.get(n)?.isOnline() ? '🟢 online' : '⚪ offline', default: chosen.has(n) })));
-    return i.reply({
-      content: `🔗 Jin bots ko sync karna hai un sab par tick karo, phir menu ke bahar click karo (mobile: menu band karo).${names.length > 25 ? '\nList me sirf 25 aate hain - baaki ke liye `/sync on bots:naam`.' : ''}`,
-      components: [new ActionRowBuilder().addComponents(menu)],
-      flags: EPHEMERAL,
-    });
-  }
-
-  /** Dropdown ka jawab. */
-  function handleSyncPick(i) {
-    if (!hasRole(i)) return reply(i, '⛔ You need the control role to use this bot. (Control role chahiye - admin se role maango.)');
-    const shown = i.component.options.map((o) => o.value);
-    const r = sync.set(i.values, shown, Object.keys(data.sessions));
-    if (r.error) return i.update({ content: `${r.error} Neeche se aur tick karo.` });   // menu wahi rehta hai
-    tellSync(i, r.removed, `⛓️‍💥 Sync **OFF** (${r.removed.join(', ')}).`);
-    return i.update({ content: announceSyncOn(i, r.group), components: [] });
-  }
-
-  /** /sync on|off|status */
-  function handleSync(i) {
-    const sub = i.options.getSubcommand();
+  /** /sync panel: dropdown (tick = synced) + All bots / Sync OFF / Refresh. Message wahi update hota hai. */
+  function syncPanel(notice) {
     const names = Object.keys(data.sessions);
-    if (sub === 'status') {
-      return reply(i, sync.list().length ? `🔗 Sync **ON**: ${syncMembers()}` : '🔗 Sync **OFF** - `/sync on` chala ke bots chuno.');
+    const group = sync.list();
+    const on = group.length > 0;
+    const lines = names.slice(0, 25).map((n) => `${group.includes(n) ? '🔗' : '▫️'} **${n}** — ${bots.get(n)?.isOnline() ? '🟢 online' : '⚪ offline'}`);
+    const state = names.length < 2 ? '⚪ Sync ke liye kam se kam **2** seasons chahiye - `/newseason` se banao.'
+      : on ? `🔗 **Sync ON** — ${group.length} bots: ${syncMembers()}`
+      : '⛓️‍💥 **Sync OFF** — dropdown se 2 ya zyada bots chuno, ya **All bots** dabao.';
+    const hint = on ? 'Inme se kisi ke channel me `/join` `/leave` `/reconnect` `/guiclick` `/refresh` `/sc` `/onjoin` `/macro` ya message likho to sab par chalega. Sirf ek bot ke liye `session:` option do. Restart par sync band ho jata hai.' : null;
+    const embed = {
+      title: '🔗 /sync',
+      color: on ? ui.COLORS.sync : ui.COLORS.gone,
+      description: [notice, state, names.length ? lines.join('\n') : null, hint, names.length > 25 ? '_Dropdown me sirf 25 bots aate hain - baaki ke liye **All bots** use karo._' : null].filter(Boolean).join('\n\n'),
+    };
+    const components = [];
+    if (names.length >= 2) {
+      const chosen = new Set(group);
+      const shown = [...names].sort((a, b) => chosen.has(b) - chosen.has(a)).slice(0, 25);    // Discord: max 25
+      components.push(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId('sync:pick').setPlaceholder('Bots chuno (2 ya zyada) — tick karke menu band karo')
+        .setMinValues(1).setMaxValues(shown.length)
+        .addOptions(shown.map((n) => ({ label: n, value: n, description: bots.get(n)?.isOnline() ? '🟢 online' : '⚪ offline', default: chosen.has(n) })))));
     }
-    if (sub === 'on') {
-      if (names.length < 2) return reply(i, '❌ Sync ke liye kam se kam **2** seasons chahiye - `/newseason` se banao.');
-      const text = String(i.options.getString('bots') ?? '').trim();
-      if (!text) return syncMenu(i, names, []);
-      const r = sync.on(text, names);
-      if (r.few) return syncMenu(i, names, r.few);              // ek hi bot chuna -> baaki list se tick karo
-      if (r.error) return reply(i, r.error);
-      return i.reply(announceSyncOn(i, r.group));
+    components.push(new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId('sync:all').setLabel('All bots').setEmoji('✅').setStyle(ButtonStyle.Success).setDisabled(names.length < 2),
+      new ButtonBuilder().setCustomId('sync:off').setLabel('Sync OFF').setEmoji('⛓️‍💥').setStyle(ButtonStyle.Danger).setDisabled(!on),
+      new ButtonBuilder().setCustomId('sync:show').setLabel('Refresh').setEmoji('🔄').setStyle(ButtonStyle.Secondary),
+    ));
+    return { embeds: [embed], components };
+  }
+
+  /** Panel ka jawab: dropdown (`sync:pick`) ya button (`sync:all|off|show`). */
+  function handleSyncPanel(i) {
+    if (!hasRole(i)) return reply(i, '⛔ You need the control role to use this bot. (Control role chahiye - admin se role maango.)');
+    const names = Object.keys(data.sessions);
+    const act = String(i.customId).split(':')[1];
+    let notice;
+    if (act === 'pick') {
+      const shown = i.component.options.map((o) => o.value);
+      const r = sync.set(i.values, shown, names);
+      if (r.error) notice = `${r.error} Dropdown se aur tick karo.`;                 // group wahi rehta hai
+      else { tellSync(i, r.removed, `⛓️‍💥 Sync **OFF** (${r.removed.join(', ')}).`); notice = announceSyncOn(i, r.group); }
+    } else if (act === 'all') {
+      const r = sync.on('all', names);
+      if (r.error) notice = r.error;
+      else notice = announceSyncOn(i, r.group);
+    } else if (act === 'off') {
+      const r = sync.off('', names);
+      if (!r.removed.length) notice = 'ℹ️ Sync pehle se OFF tha.';
+      else { tellSync(i, r.removed, `⛓️‍💥 Sync **OFF** (${r.removed.join(', ')}).`); notice = '⛓️‍💥 Sync **OFF** ho gaya.'; }
     }
-    const r = sync.off(i.options.getString('bots'), names);
-    if (r.error) return reply(i, r.error);
-    if (!r.removed.length) return reply(i, 'ℹ️ Inme se koi synced nahi tha - kuch nahi badla.');
-    tellSync(i, r.removed, `⛓️‍💥 Sync **OFF** (${r.removed.join(', ')})${r.group.length ? ` - abhi synced: ${r.group.join(', ')}` : ''}.`);
-    return i.reply(`⛓️‍💥 Sync se hataye: **${r.removed.join(', ')}**.${r.group.length ? ` Abhi synced: ${syncMembers()}` : ' Sync ab **OFF** hai.'}`);
+    return i.update(syncPanel(notice));
   }
 
   // ── /guiclick (ek bot par) ───────────────────────────────────────────────────
@@ -804,7 +1188,182 @@ async function startDiscord() {
     const done = await performClick(name, target, slot);
     queueTo(chanOf(name), done.text);
     const card = await cardAfterClick(name, target, done);
-    if (card) queueTo(guiOn(name) ? guiCfg().channelId : chanOf(name), card);
+    if (card) queueTo(guiOn() ? guiCfg().channelId : chanOf(name), card);
+  }
+
+  // ── GUI open hone par bot channel me slot-naam ke buttons (click = /guiclick jaisa) ─────────────────
+  const GUI_PANEL_MAX = 100;                      // 25 buttons ya (zyada slots ho to) 25-25 ke select menus, max 4
+  /** Blue "🪟 GUI" box + named slots ke buttons (ek hi message). @returns {{embed, components}|null}  (named slot nahi to null) */
+  function guiPanel(name, dump, headline) {
+    const named = dump?.open ? gui.namedSlots(dump.slots) : [];
+    if (!named.length) return null;
+    const wid = String(dump.windowId ?? '?');
+    const pretty = (x) => `${x.slot}: ${x.text}${x.count > 1 ? ` x${x.count}` : ''}`;
+    const rows = [];
+    if (named.length <= 25) {
+      for (let k = 0; k < named.length; k += 5) {
+        rows.push(new ActionRowBuilder().addComponents(named.slice(k, k + 5).map((x) =>
+          new ButtonBuilder().setCustomId(`gc:${name}:${wid}:${x.slot}`).setLabel(pretty(x).slice(0, 80)).setStyle(ButtonStyle.Secondary))));
+      }
+    } else {
+      const list = named.slice(0, GUI_PANEL_MAX);
+      for (let k = 0; k < list.length; k += 25) {
+        rows.push(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(`gcs:${name}:${wid}:${k / 25}`)
+          .setPlaceholder(`Slot chuno (${list[k].slot}-${list[Math.min(k + 24, list.length - 1)].slot})`)
+          .addOptions(list.slice(k, k + 25).map((x) => ({ label: pretty(x).slice(0, 100), value: String(x.slot) })))));
+      }
+    }
+    const [bx] = ui.boxes(`🪟 ${headline}\n👇 Slot ke naam par click karo (**${name}** us slot ko click karega):`);
+    return { embed: bx.embed, components: rows };
+  }
+
+  /** Button / select se GUI slot click (customId `gc:<bot>:<windowId>:<slot>` ya `gcs:...` + value=slot). */
+  async function handleGuiPanelClick(i) {
+    if (!hasRole(i)) return reply(i, '⛔ You need the control role to use this bot. (Control role chahiye - admin se role maango.)');
+    const [, name, wid] = String(i.customId).split(':');
+    const slot = i.isStringSelectMenu?.() ? Number.parseInt(i.values?.[0], 10) : Number.parseInt(String(i.customId).split(':')[3], 10);
+    const bot = bots.get(name);
+    if (!bot) return reply(i, `❌ Season **${name}** ab nahi hai.`);
+    if (!Number.isInteger(slot) || slot < 0) return reply(i, '❌ Slot samajh nahi aaya.');
+    const mname = macroRunner.status(name).task?.name;
+    if (mname) return reply(i, `⛔ **${name}**: macro **${mname}** chal raha hai - pehle \`/macro stop\`, phir click karo.`);
+    if ((onjoinActive.get(name) || 0) > 0) return reply(i, `⏳ **${name}**: \`/onjoin\` chal raha hai - khatam hone ke baad click karo.`);
+    if (!bot.isOnline()) return reply(i, `⚠️ **${name}** online nahi hai - pehle \`/join\`.`);
+    const dump = gui.dumpOpenContainer(bot);
+    if (!dump.open || String(dump.windowId ?? '?') !== wid) return reply(i, `⚠️ **${name}**: ye GUI ab khula nahi (band ya badal gaya). Naya GUI aaye to uske buttons use karo, ya \`/guiclick\`.`);
+    await i.deferReply();
+    const done = await performClick(name, 'gui', slot);
+    await i.editReply(done.text);
+    try {
+      const card = await cardAfterClick(name, 'gui', done);                // GUI badla to naya card + naye buttons
+      if (!card) return;
+      const target = guiOn() ? guiCfg().channelId : i.channelId;
+      queueTo(target, card);
+      const next = guiPanel(name, gui.dumpOpenContainer(bot), `GUI badla — **${name}**`);
+      if (next) queueTo(i.channelId, next);
+    } catch (e) { console.warn(`[Discord] gui panel follow-up failed: ${e.message}`); }
+    return null;
+  }
+
+  // ── /hit: auto left-click ───────────────────────────────────────────────────────
+  /** Turn auto-hit on/off for one season: saved (survives restarts) and announced in the log channel. */
+  function setHit(name, on) {
+    const bot = bots.get(name);
+    const was = !!bot.autoHit?.on;
+    bot.setAutoHit(on);
+    sessionOf(name).hit = on;
+    persist();
+    if (was === on) return;
+    const s = bot.autoHit;
+    sendLog(box(on
+      ? { color: COLORS.ok, title: `🗡️ ${name} — Auto-hit ON`, description: `Har **${HIT.everyMs / 1000}s** left-click · **${HIT.reach}** block tak ka mob maarega${bot.isOnline() ? '' : '\n🟡 Bot abhi offline - join hote hi shuru'}`, footer: ctxLine(name) }
+      : { color: COLORS.error, title: `⏹️ ${name} — Auto-hit OFF`, description: `Band. **${s.hits}** hits · **${s.swings}** swings · ${fmtDur(s.stoppedAt - s.since)} chala`, footer: ctxLine(name) }));
+  }
+
+  /** /status ke liye inventory: bhare/khali slots (36 = hotbar + bag), haath ka item, sabse zyada wale 5 items. 36 slots par ek loop - halka. */
+  function inventoryLines(b, online) {
+    const slots = b.inventory?.slots || [];
+    if (!online || slots.length < 36) return ['🎒 **Inventory:** —'];
+    let used = 0; const tot = new Map();
+    for (let k = 0; k < 36; k++) {
+      if (gui.isEmptySlot(slots[k])) continue;
+      used++;
+      const nm = gui.itemName(slots[k]);
+      tot.set(nm, (tot.get(nm) || 0) + (gui.countOf(slots[k]) || 1));
+    }
+    const top = [...tot.entries()].sort((x, y) => y[1] - x[1]).slice(0, 5).map(([nm, c]) => `\`${nm}\` ×${c}`).join(' · ');
+    const held = gui.isEmptySlot(slots[b.inventory.heldSlot]) ? null : gui.itemName(slots[b.inventory.heldSlot]);
+    return [
+      `🎒 **Inventory:** **${used}/36** bhare · ${36 - used} khali${used === 36 ? ' · 🔴 **FULL**' : ''}`,
+      `✋ **Haath me:** ${held ? `\`${held}\`` : 'khali'}`,
+      `📦 **Items:** ${top || 'kuchh nahi'}`,
+    ];
+  }
+
+  /** /status: ek bot ki poori jaankari + mods on/off (✅ / ❌). Sirf padhta hai, kuchh badalta nahi. */
+  function statusCard(n) {
+    const b = bots.get(n); const st = b.status(); const sv = sessionOf(n)?.server;
+    const online = st.state === 'online'; const up = online ? uptimeOf(n) : null;
+    const px = sv?.proxy ? PROXIES.find((p) => p.id === sv.proxy) : null;
+    const ROMAN = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X'];
+    const mmss = (ms) => { const t = Math.ceil(ms / 1000); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`; };
+    const pots = online ? b.activeEffects() : [];
+    const potion = !online ? '—' : pots.length
+      ? pots.map((p) => `${p.name}${p.level > 1 ? ` ${ROMAN[p.level - 1] || p.level}` : ''}${p.leftMs === null ? ' (∞)' : ` (${mmss(p.leftMs)})`}`).join(' · ') : 'koi nahi';
+    const life = !online ? '⚪ **Offline**' : b.dead ? '💀 **Dead** (mar gaya - `/refresh`)' : `🟢 **Alive**${b.health != null ? ` · ❤️ ${Math.round(b.health * 10) / 10}/20` : ''}`;
+    const info = [
+      `👤 **Username:** ${st.account ? `\`${st.account}\`` : '_login nahi_'}`,
+      `🖥️ **Server:** ${sv ? `\`${sv.address}:${sv.port}\`` : '—'}${online && st.transport ? ` · ${st.transport}` : ''}`,
+      `🛰️ **Proxy:** ${px ? `${px.location} · \`${px.id}\`` : sv?.proxy ? `\`${sv.proxy}\`` : 'Direct (no proxy)'}`,
+      `⏱️ **Uptime:** ${up !== null ? `**${fmtDur(up)}**` : '—'}`,
+      `🧪 **Potion:** ${potion}`,
+      `❤️ **Life:** ${life}`,
+      ...inventoryLines(b, online),
+    ];
+    const tick = (on) => (on ? '✅' : '❌');
+    const hs = b.autoHit;
+    const ms = macroRunner.status(n); const trig = ms.triggers.filter((g) => !g.paused);
+    const saved = onjoin.forSeason(n).length; const steps = onjoin.activeSteps(n).length; const running = (onjoinActive.get(n) || 0) > 0;
+    const ojMode = onjoin.getMode(n);
+    const peers = syncPeers(n);
+    const scN = scList.filter((x) => x.season === n).length;
+    const mods = [
+      `${tick(!!hs?.on)} **Auto-hit**${hs?.on ? ` — har ${HIT.everyMs / 1000}s · **${hs.hits}** hit${online ? '' : ' · 🟡 offline, join par shuru'}` : ''}`,
+      `${tick(!!ms.task || trig.length > 0)} **Macro**${ms.task ? ` — **${ms.task.name}** (round ${ms.task.round})` : trig.length ? ` — ${trig.length} chat trigger` : ''}`,
+      `${tick(steps > 0)} **OnJoin**${steps ? ` — ${steps} step${ojMode === 'one' ? ` (chuna hua, ${saved} saved)` : ''}${running ? ' · ⏳ abhi chal raha' : ''}` : saved ? ` — OFF (${saved} saved)` : ''}`,
+      `${tick(scN > 0)} **/sc**${scN ? ` — ${scN} saved` : ''}`,
+      `${tick(guiOn())} **GUI log**`,
+      `${tick(peers.length > 0)} **Sync**${peers.length ? ` — ${[n, ...peers].join(', ')}` : ''}`,
+      `${tick(roleIds.length > 0)} **Role lock**${roleIds.length ? '' : ' (sabke liye khula)'}`,
+    ];
+    return {
+      embeds: [{
+        title: `📊 ${n} — Status`,
+        color: !online ? COLORS.closed : b.dead ? COLORS.error : COLORS.ok,
+        description: info.join('\n'),
+        fields: [{ name: '⚙️ Mods', value: mods.join('\n') }],
+        footer: { text: 'Live status • /status dobara chalao refresh ke liye' },
+        timestamp: new Date().toISOString(),
+      }],
+    };
+  }
+
+  /** Status card: state, counters, last mob - with a Start/Stop and a Refresh button. */
+  function hitCard(name) {
+    const bot = bots.get(name);
+    const s = bot.autoHit || { on: false, hits: 0, swings: 0, last: null };
+    const held = bot.isOnline() ? gui.itemName(bot._getHeldItem()) : null;
+    const state = !s.on ? '🔴 **OFF**' : bot.isOnline() ? '🟢 **ON** — maar raha hai' : '🟡 **ON** — bot offline, join hote hi shuru';
+    const embed = {
+      title: `🗡️ Auto-hit — ${name}`,
+      color: !s.on ? COLORS.error : bot.isOnline() ? COLORS.ok : COLORS.warn,
+      description: state,
+      fields: [
+        { name: '⏱️ Har', value: `${HIT.everyMs / 1000}s`, inline: true },
+        { name: '🎯 Reach', value: `${HIT.reach} blocks`, inline: true },
+        { name: '⌛ Chala', value: s.since ? fmtDur((s.on ? Date.now() : s.stoppedAt) - s.since) : '—', inline: true },
+        { name: '🗡️ Hits', value: `**${s.hits}** mob · ${s.swings} swing`, inline: true },
+        { name: '👾 Last mob', value: s.last ? `\`${s.last}\`` : '—', inline: true },
+        { name: '✋ Haath me', value: held ? `\`${held}\`` : '—', inline: true },
+      ],
+      footer: { text: ctxLine(name) || name },
+      timestamp: new Date().toISOString(),
+    };
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId(`hit:${s.on ? 'off' : 'on'}:${name}`).setLabel(s.on ? 'Stop' : 'Start').setEmoji(s.on ? '⏹️' : '▶️')
+        .setStyle(s.on ? ButtonStyle.Danger : ButtonStyle.Success),
+      new ButtonBuilder().setCustomId(`hit:show:${name}`).setLabel('Refresh').setEmoji('🔄').setStyle(ButtonStyle.Secondary),
+    );
+    return { embeds: [embed], components: [row] };
+  }
+
+  /** Card buttons (customId `hit:on|off|show:<season>`). */
+  async function handleHitButton(i) {
+    if (!hasRole(i)) return reply(i, '⛔ You need the control role to use this bot. (Control role chahiye - admin se role maango.)');
+    const [, act, name] = String(i.customId).split(':');
+    if (!bots.has(name)) return i.update({ content: `❌ Season **${name}** ab nahi hai.`, embeds: [], components: [] });
+    if (act === 'on' || act === 'off') setHit(name, act === 'on');
+    return i.update(hitCard(name));
   }
 
   // ── Slash commands ───────────────────────────────────────────────────────────
@@ -836,9 +1395,24 @@ async function startDiscord() {
           } catch (e) { console.warn(`[Discord] onjoin autocomplete: ${e.message}`); }
           try { return await i.respond(choices); } catch { return; }
         }
-        if (i.commandName === 'sync' && f.name === 'bots') {
-          const pool = i.options.getSubcommand() === 'off' ? sync.list() : Object.keys(data.sessions);
-          try { return await i.respond(sync.choices(f.value, pool)); } catch { return; }
+        if (i.commandName === 'macro') {
+          const sn = seasonOfChannel(i.channelId);
+          const bot = sn && bots.get(sn);
+          const typed = String(f.value ?? '').trim();
+          let choices = [];
+          try {
+            if (f.name === 'name') choices = sn && i.options.getSubcommand() !== 'set' ? macro.nameChoices(sn, typed) : [];
+            else if (f.name === 'step') choices = sn ? macro.delChoices(sn, i.options.getString('name') || '', typed) : [];
+            else if (f.name === 'value' && bot) {
+              const action = i.options.getString('action');
+              if (action === 'gui') {
+                const dump = gui.dumpOpenContainer(bot);
+                choices = (dump.open ? gui.guiSlotChoices(dump.slots, typed) : gui.guiSlotChoices(lastGui.get(sn)?.slots || [], typed, ' (last seen)')).map((o) => ({ ...o, value: String(o.value) }));
+                if (!choices.length) choices = /^\d{1,3}$/.test(typed) ? [{ name: `GUI slot ${typed}`, value: typed }] : [{ name: 'ℹ️ GUI khula nahi / slot nahi mile - slot number khud likho', value: '0' }];
+              } else choices = macro.valueChoices(action, bot, typed);
+            }
+          } catch (e) { console.warn(`[Discord] macro autocomplete: ${e.message}`); }
+          try { return await i.respond(choices); } catch { return; }
         }
         if (i.commandName === 'sc' && f.name === 'sc') {
           let choices = sc.delChoices(String(f.value ?? '').trim(), seasonOfChannel(i.channelId));
@@ -856,12 +1430,19 @@ async function startDiscord() {
         const names = Object.keys(data.sessions).filter((n) => n.toLowerCase().includes(typed)).slice(0, 25);
         return i.respond(names.map((n) => ({ name: n, value: n })));
       }
-      const label = i.commandName ? `/${i.commandName}` : '/sync';     // har reply rang wale box me
+      const isMacroUi = String(i.customId || '').startsWith('macro:');
+      const isGuiPanel = /^gcs?:/.test(String(i.customId || ''));
+      const isOnjoinUi = String(i.customId || '').startsWith('oj:');
+      const label = i.commandName ? `/${i.commandName}` : isMacroUi ? '/macro' : isGuiPanel ? '/guiclick' : isOnjoinUi ? '/onjoin' : '/sync';     // har reply rang wale box me
       for (const method of ['reply', 'editReply', 'followUp', 'update']) {
         const original = i[method]?.bind(i);
-        if (original) i[method] = (payload) => original(ui.boxed(payload, label));
+        if (original) i[method] = (payload) => original(withTag(ui.boxed(payload, label), syncTag(i)));
       }
-      if (i.isStringSelectMenu?.() && i.customId === 'sync:pick') return await handleSyncPick(i);
+      if ((i.isStringSelectMenu?.() && i.customId === 'sync:pick') || (i.isButton?.() && /^sync:(all|off|show)$/.test(String(i.customId)))) return await handleSyncPanel(i);
+      if (isMacroUi && (i.isStringSelectMenu?.() || i.isModalSubmit?.())) return await handleMacroUi(i);
+      if (i.isButton?.() && String(i.customId).startsWith('hit:')) return await handleHitButton(i);
+      if (i.isButton?.() && isOnjoinUi) return await handleOnjoinPanel(i);
+      if ((i.isButton?.() && String(i.customId).startsWith('gc:')) || (i.isStringSelectMenu?.() && String(i.customId).startsWith('gcs:'))) return await handleGuiPanelClick(i);
       if (!i.isChatInputCommand()) return;
       if (!hasRole(i)) return reply(i, '⛔ You need the control role to use this bot. (Control role chahiye - admin se role maango.)');
 
@@ -917,10 +1498,21 @@ async function startDiscord() {
           const name = seasonOf(i);
           if (!name || !bots.has(name)) return reply(i, '❌ No season here.');
           const peers = peersFor(i);
-          await Promise.all([name, ...peers].map((n) => { cancelPendingJoin(n); cancelOnjoin(n); sessionOf(n).online = false; return bots.get(n).leave(); }));
+          await Promise.all([name, ...peers].map((n) => { cancelPendingJoin(n); cancelOnjoin(n); macroRunner.halt(n); sessionOf(n).online = false; return bots.get(n).leave(); }));
           persist();
           for (const n of peers) syncLine(n, name, '`/leave` - server chhod diya');
           return i.reply(`👋 **${name}** left the server.${syncNote(peers, [])}`);
+        }
+
+        case 'reconnect': {
+          const name = seasonOf(i);
+          if (!name || !bots.has(name)) return reply(i, '❌ No season here.');
+          const pl = reconnectPlan(name);
+          if (pl.skip) return reply(i, `❌ **${name}**: ${pl.skip}.`);
+          const note = syncReconnect(name, peersFor(i));
+          await i.reply(`🔁 **${name}** reconnect → ${reconnectWhere(pl)} - sirf ek try, apne aap dobara nahi hoga…${note}`);
+          joinSession(name, pl.address, pl.port, pl.proxy?.id || null, RECONNECT_ONCE);        // result channel me aata hai
+          return;
         }
 
         case 'setlogchannel': {
@@ -934,24 +1526,9 @@ async function startDiscord() {
         case 'setguilog': {
           const ch = i.options.getChannel('channel') || i.channel;
           const g = guiCfg();
-          g.channelId = ch.id; g.enabled = true; g.seasons = {};
+          g.channelId = ch.id; delete g.enabled; delete g.seasons;       // purane on/off settings hata do
           persist();
-          return i.reply(`✅ Saare seasons ke bots ki GUI info ab <#${ch.id}> me aayegi (sirf named slots, slot number ke saath).\n\`/guilog off\` / \`/guilog on\` se printing band/chalu. Ek season ke liye: \`/guilog off session:bot1\`.`);
-        }
-
-        case 'guilog': {
-          const on = i.options.getString('mode', true) === 'on';
-          const sess = i.options.getString('session');
-          const g = guiCfg();
-          if (sess) {
-            if (!bots.has(sess)) return reply(i, `❌ Season **${sess}** nahi mila.`);
-            g.seasons[sess] = on;
-          } else {
-            g.enabled = on; g.seasons = {};
-          }
-          persist();
-          const warn = g.channelId ? '' : '\n⚠️ Abhi GUI log channel set nahi hai - pehle `/setguilog` chalao.';
-          return i.reply(`${on ? '🟢' : '⏸️'} GUI log **${on ? 'ON' : 'OFF'}** (${sess ? `season ${sess}` : 'saare seasons'}).${warn}`);
+          return i.reply(`✅ Saare seasons ke bots ki GUI info ab <#${ch.id}> me aayegi (sirf named slots, slot number ke saath).`);
         }
 
         case 'guiclick': {
@@ -960,8 +1537,15 @@ async function startDiscord() {
           const bot = bots.get(name);
           const target = i.options.getString('action') || 'gui';
           const slot = i.options.getInteger('slot', true);
-          const peers = peersFor(i);
-          const spread = () => fanOut(name, peers, `\`/guiclick ${target} slot:${slot}\``, (n) => peerClick(n, target, slot));
+          const macroOn = (n) => macroRunner.status(n).task?.name;           // macro chal raha ho to /guiclick nahi chalta
+          if (macroOn(name)) return reply(i, `⛔ **${name}**: macro **${macroOn(name)}** chal raha hai - pehle \`/macro stop\`, phir \`/guiclick\`.`);
+          const allPeers = peersFor(i);
+          const peers = allPeers.filter((n) => !macroOn(n));
+          const blocked = allPeers.filter((n) => macroOn(n)).map((n) => `${n} (macro **${macroOn(n)}** chal raha - \`/macro stop\`)`);
+          const spread = () => {
+            const base = fanOut(name, peers, `\`/guiclick ${target} slot:${slot}\``, (n) => peerClick(n, target, slot));
+            return blocked.length ? `${base || '\n🔗 sync: '}${base ? ' · ' : ''}skip: ${blocked.join(', ')}` : base;
+          };
           if (!bot.isOnline()) return reply(i, `⚠️ **${name}** online nahi hai - pehle \`/join\`.${spread()}`);
           await i.deferReply();
 
@@ -972,7 +1556,7 @@ async function startDiscord() {
           try {
             const card = await cardAfterClick(name, target, done);
             if (!card) return;
-            if (guiOn(name) && guiCfg().channelId !== i.channelId) {
+            if (guiOn() && guiCfg().channelId !== i.channelId) {
               queueTo(guiCfg().channelId, card);
               await i.followUp({ content: `🪟 **${name}**: GUI info <#${guiCfg().channelId}> me bheji.`, flags: EPHEMERAL });
             } else {
@@ -997,12 +1581,34 @@ async function startDiscord() {
           return i.reply(`${await refreshText(name)}${note}`);
         }
 
+        case 'status': {
+          const name = seasonOf(i);
+          if (!name || !bots.has(name)) return reply(i, '❌ Is channel me koi season nahi.');
+          return i.reply(statusCard(name));
+        }
+
+        case 'hit': {
+          const name = seasonOf(i);
+          if (!name || !bots.has(name)) return reply(i, '❌ Is channel me koi season nahi.');
+          const mode = i.options.getString('mode');
+          const on = mode ? mode === 'on' : !bots.get(name).autoHit?.on;
+          setHit(name, on);
+          const note = fanOut(name, peersFor(i), `\`/hit ${on ? 'on' : 'off'}\``, async (n) => { setHit(n, on); queueTo(chanOf(n), { embed: hitCard(n).embeds[0] }); });
+          const card = hitCard(name);
+          if (note) card.embeds.push({ title: '🔗 SYNC', description: note.replace(/^\n🔗 sync: /, ''), color: ui.COLORS.sync });
+          return i.reply(card);
+        }
+
         case 'removeseason': {
           const name = seasonOf(i);
           if (!name || !bots.has(name)) return reply(i, '❌ No such season.');
           cancelPendingJoin(name);
           cancelOnjoin(name);
           onjoin.remove(name, '*');
+          onjoin.clearState(name);
+          macroRunner.halt(name);
+          macro.removeSeason(name);
+          bots.get(name).setAutoHit(false);
           sync.remove(name);
           await bots.get(name).leave();
           bots.delete(name);
@@ -1039,8 +1645,9 @@ async function startDiscord() {
           return i.reply({ embeds: [box({ color, title: '🌐 Seasons Dashboard', description: head + more, fields, footer: 'Live status • /seasons dobara chalao refresh ke liye' }).embed] });
         }
 
-        case 'sync': return handleSync(i);
+        case 'sync': return i.reply(syncPanel());
         case 'onjoin': return handleOnjoin(i);
+        case 'macro': return handleMacro(i);
 
         case 'sc': {
           const sub = i.options.getSubcommand();
@@ -1143,6 +1750,7 @@ async function startDiscord() {
     const problems = [...offline.map((n) => `${n} (offline)`), ...[...failed].map((n) => `${n} (send fail)`)];
     try {
       await msg.react(failed.size === ready.length ? '❌' : problems.length ? '⚠️' : '✅');
+      if (targets.length > 1) await msg.react('🔗');                   // sync ON: ye message sab synced bots par gaya
       if (targets.length > 1 && problems.length) await msg.reply(ui.boxed({ content: `🔗 sync skip: ${problems.join(', ')}`, allowedMentions: { repliedUser: false } }));
     } catch { /* no permission */ }
   });

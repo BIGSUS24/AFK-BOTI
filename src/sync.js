@@ -64,18 +64,6 @@ function createSync() {
     },
     /** Season delete hua. */
     remove(name) { group.delete(name); tidy(); },
-    /** Autocomplete for a comma list: "bot1,bo" -> "bot1,bot2", "bot1,bot3". */
-    choices(typed, names) {
-      const parts = String(typed ?? '').split(/[,\s]+/);
-      const last = parts.pop().toLowerCase();
-      const done = parts.filter(Boolean);
-      const taken = new Set(done.map((n) => n.toLowerCase()));
-      const out = !done.length && 'all'.includes(last) && names.length ? ['all'] : [];
-      for (const n of names) {
-        if (!taken.has(n.toLowerCase()) && n.toLowerCase().includes(last)) out.push([...done, n].join(','));
-      }
-      return out.filter((v) => v.length <= 100).slice(0, 25).map((v) => ({ name: v, value: v }));
-    },
   };
 }
 

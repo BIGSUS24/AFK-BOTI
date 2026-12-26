@@ -354,6 +354,38 @@ function sendUseItemOnBlock(bot, { pos, face, clickPos, eye }) {
   bot._sendInventoryTransactionUse(data);
 }
 
+/**
+ * Open GUI me player-inventory slot `src` ka poora stack GUI ke khali slot `dest` me rakho (shift-click jaisa; /macro putinv).
+ * Never throws. Response ack na aaye to ok:true, acked:false (click ki tarah - bheja ja chuka).
+ */
+async function putInvSlot(bot, src, dest) {
+  if (!bot.connected) return { ok: false, error: 'Not connected' };
+  if (!bot.getOpenContainer?.()) return { ok: false, error: 'No GUI is currently open' };
+  const item = (bot.inventory?.slots || [])[src];
+  if (isEmptySlot(item)) return { ok: false, error: `inventory slot ${src} is empty` };
+  const label = itemDisplayName(item) || itemName(item);
+  const count = countOf(item);
+  try {
+    const reqId = await bot.sendItemStackRequest([{
+      type_id: 'place',
+      count,
+      source: slotInfo(INV_CONTAINER, src, stackIdOf(item)),
+      destination: slotInfo(GUI.container, dest, 0),
+    }]);
+    const resp = await waitForEvent(
+      bot, 'itemStackResponse',
+      (p) => (p?.responses || []).some((r) => String(r.request_id) === String(reqId)),
+      GUI.clickTimeoutMs,
+    );
+    if (!resp) return { ok: true, acked: false, label, count };
+    const r2 = resp.responses.find((x) => String(x.request_id) === String(reqId));
+    const ok = !r2 || r2.status === 'ok';
+    return { ok, acked: true, label, count, status: r2?.status, error: ok ? undefined : `server ne item nahi rakha (${r2?.status})` };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
 // ── Autocomplete (the "suggestions") ──────────────────────────────────────────────────────────
 
 const clip = (s, n) => (String(s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s));
@@ -384,5 +416,5 @@ function guiSlotChoices(slots, typed = '', tag = '') {
 module.exports = {
   isEmptySlot, itemName, itemDisplayName, stackIdOf, countOf, stripColors, cleanLabel, hasText,
   slotsOf, namedSlots, slotLine, dumpOpenContainer, waitForGui, waitForEvent, clickSlotOnce,
-  inventoryDump, useInventorySlot, sendUseItemInAir, equipInventorySlot, sendUseItemOnBlock, warmUseItem, invSlotChoices, guiSlotChoices,
+  inventoryDump, useInventorySlot, putInvSlot, sendUseItemInAir, equipInventorySlot, sendUseItemOnBlock, warmUseItem, invSlotChoices, guiSlotChoices,
 };

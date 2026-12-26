@@ -20,7 +20,8 @@ class FakeClient {
   once(e, f) { return this.on(e, f); }
   async login() {}
 }
-class FakeREST { setToken() { return this; } async put() {} }
+let commands = [];
+class FakeREST { setToken() { return this; } async put(_r, { body }) { commands = body; } }
 const key = require.resolve('discord.js');
 require.cache[key] = { id: key, filename: key, loaded: true, exports: { ...real, Client: FakeClient, REST: FakeREST } };
 
@@ -176,19 +177,13 @@ const run = async (i) => { for (const f of handlers.interactionCreate) await f(i
   assert.ok(/click failed — Slot 40 is empty/.test(replies.at(-1)));
   ok('empty slot gives a clear error');
 
-  // 6) /guilog off / on (global and per season)
+  // 6) GUI log hamesha ON: /guilog command ab nahi hai
+  assert.ok(!commands.some((c) => c.name === 'guilog'), '/guilog removed');
   sent.length = 0;
-  await run(interaction('guilog', 'GL', { mode: 'off' }));
   fake.emit('container_close', { window_id: 3, window_type: 'container', server: true });
   openGui(); await sleep(1800);
-  assert.strictEqual(text('GL'), '', 'nothing printed while off: ' + text('GL'));
-  await run(interaction('guilog', 'GL', { mode: 'on', session: 'bot1' }));
-  fake.emit('container_close', { window_id: 3, window_type: 'container', server: true });
-  openGui(); await sleep(1800);
-  assert.ok(/GUI opened — bot1/.test(text('GL')));
-  await run(interaction('guilog', 'GL', { mode: 'on' }));
-  assert.ok(/ON/.test(replies.at(-1)));
-  ok('/guilog off stops printing, /guilog on session:bot1 / on brings it back');
+  assert.ok(/GUI opened — bot1/.test(text('GL')), 'always printing');
+  ok('GUI log is always on (no /guilog command)');
 
   // 7) action:inv - hotbar item and a main-inventory item (moved to hotbar first)
   fake.emit('container_close', { window_id: 3, window_type: 'container', server: true });

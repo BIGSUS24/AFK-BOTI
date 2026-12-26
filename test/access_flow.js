@@ -70,11 +70,20 @@ async function auto(member) {
   for (const f of handlers.interactionCreate) await f(i);
   return out;
 }
-async function pick(member) {
+async function pick(member, customId = 'sync:pick', values = ['bot1', 'bot2']) {
   let out = '';
   const set = async (x) => { out += typeof x === 'string' ? x : unbox(x).content || ''; };
-  const i = { isAutocomplete: () => false, isStringSelectMenu: () => true, isChatInputCommand: () => false, customId: 'sync:pick', channelId: 'C1', member,
-    component: { options: [{ value: 'bot1' }, { value: 'bot2' }] }, values: ['bot1', 'bot2'], replied: false, deferred: false, reply: set, update: set, editReply: set, followUp: set };
+  const i = { isAutocomplete: () => false, isStringSelectMenu: () => true, isModalSubmit: () => false, isChatInputCommand: () => false, customId, channelId: 'C1', member,
+    component: { options: [{ value: 'bot1' }, { value: 'bot2' }] }, values, replied: false, deferred: false, reply: set, update: set, editReply: set, followUp: set };
+  for (const f of handlers.interactionCreate) await f(i);
+  await sleep(20);
+  return out;
+}
+async function btn(member, customId) {
+  let out = '';
+  const set = async (x) => { out += typeof x === 'string' ? x : unbox(x).content || ''; };
+  const i = { isAutocomplete: () => false, isButton: () => true, isStringSelectMenu: () => false, isModalSubmit: () => false, isChatInputCommand: () => false, customId, channelId: 'C1', member,
+    replied: false, deferred: false, reply: set, update: set, editReply: set, followUp: set };
   for (const f of handlers.interactionCreate) await f(i);
   await sleep(20);
   return out;
@@ -114,6 +123,26 @@ async function say(content, member, extra = {}) {
   assert.ok(/control role/.test(await pick(bad)), 'dropdown blocked');
   assert.ok(!/control role/.test(await pick(good)) , 'dropdown allowed');
   ok('/sync dropdown checks role');
+
+  // macro menu (dropdown) bhi role check karta hai
+  assert.ok(/control role/.test(await pick(bad, 'macro:name', ['x'])), 'macro menu blocked');
+  assert.ok(/control role/.test(await pick(bad, 'macro:when:x', ['once'])), 'macro trigger menu blocked');
+  assert.ok(!/control role/.test(await pick(good, 'macro:name', ['x'])), 'macro menu allowed');
+  ok('/macro run menu checks role');
+
+  // GUI slot buttons / menus bhi role check karte hain
+  assert.ok(/control role/.test(await pick(bad, 'gcs:bot1:3:0', ['1'])), 'gui panel select blocked');
+  assert.ok(!/control role/.test(await pick(good, 'gcs:bot1:3:0', ['1'])), 'gui panel select allowed (then fails for other reasons)');
+  ok('GUI slot panel checks role');
+
+  // /onjoin use buttons bhi role check karte hain
+  assert.ok(/control role/.test(await btn(bad, 'sync:all')), 'sync panel All blocked');
+  assert.ok(/control role/.test(await btn(bad, 'sync:off')), 'sync panel OFF blocked');
+  assert.ok(!/control role/.test(await btn(good, 'sync:show')), 'sync panel allowed');
+  assert.ok(/control role/.test(await btn(bad, 'oj:off:bot1')), 'onjoin panel off blocked');
+  assert.ok(/control role/.test(await btn(bad, 'oj:alloff:-')), 'onjoin panel all-off blocked');
+  assert.ok(!/control role/.test(await btn(good, 'oj:show:bot1')), 'onjoin panel allowed');
+  ok('/onjoin use buttons check role');
 
   // channel messages -> game chat
   calls.length = 0;

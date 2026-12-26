@@ -76,20 +76,92 @@ function saveAll(list) {
 
 const forSeason = (season) => loadAll().filter((s) => s.season === season);
 
+// ── /onjoin use: kaunsa saved kaam chalega ───────────────────────────────────
+// State alag file me: onjoin_state.json = { season: { mode: 'one'|'off', id? } }.
+// Entry nahi = purana tarika ("all": saare saved kaam chalte hain) - isliye pehle ka sab kuchh waisa hi chalta hai.
+const stateFile = () => path.join(store.ROOT, 'onjoin_state.json');
+
+function loadState() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(stateFile(), 'utf8'));
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  } catch { return {}; }
+}
+
+function saveState(st) {
+  try {
+    if (!Object.keys(st).length) { fs.rmSync(stateFile(), { force: true }); return true; }
+    fs.mkdirSync(store.ROOT, { recursive: true });
+    const tmp = `${stateFile()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(st, null, 2));
+    fs.renameSync(tmp, stateFile());
+    return true;
+  } catch (e) {
+    console.warn(`[OnJoin] could not save ${stateFile()}: ${e.message}`);
+    return false;
+  }
+}
+
+function setState(season, entry) {
+  const st = loadState();
+  if (entry) st[season] = entry; else delete st[season];
+  return saveState(st);
+}
+
+/** 'all' (purana: sab chalte hain) | 'one' (sirf chuna hua) | 'off' (kuchh nahi). */
+function getMode(season) {
+  const e = loadState()[season];
+  if (!e) return 'all';
+  if (e.mode === 'one') return forSeason(season).some((s) => s.id === e.id) ? 'one' : 'off';
+  return 'off';
+}
+
+/** Chuna hua kaam id (mode 'one' me), warna null. */
+const selectedId = (season) => (getMode(season) === 'one' ? loadState()[season].id : null);
+
+/** Ye kaam chalu hai? ('all' me har kaam, 'one' me sirf chuna hua, 'off' me koi nahi). */
+const isActive = (season, id) => { const m = getMode(season); return m === 'all' || (m === 'one' && selectedId(season) === id); };
+
+/** Join par jo kaam chalenge. */
+const activeSteps = (season) => forSeason(season).filter((s) => isActive(season, s.id));
+
+/** Sirf ye kaam chalao (baaki off). @returns {boolean} false = ye kaam is season me nahi hai */
+function setOne(season, id) {
+  if (!forSeason(season).some((s) => s.id === id)) return false;
+  return setState(season, { mode: 'one', id });
+}
+
+/** Is season ka onjoin off (kaam saved rehte hain). */
+const setOff = (season) => setState(season, { mode: 'off' });
+
+/** Purane tarike par wapas (sab chalenge) - delete / removeseason ke baad safai. */
+const clearState = (season) => setState(season, null);
+
+/** Delete ke baad state theek karo: chuna hua kaam gaya -> off; kuchh bacha hi nahi -> purana tarika. */
+function fixState(season) {
+  const e = loadState()[season];
+  if (!e) return;
+  if (!forSeason(season).length) clearState(season);
+  else if (e.mode === 'one' && !forSeason(season).some((s) => s.id === e.id)) setOff(season);
+}
+
 /** @returns {{ok:true,count}|{ok:false,error}} */
 function add(season, step) {
   const list = loadAll();
   const count = list.filter((s) => s.season === season).length;
   if (count >= MAX_STEPS) return { ok: false, error: `max ${MAX_STEPS} kaam` };
-  list.push({ id: crypto.randomBytes(5).toString('hex'), season, ...step });
-  return saveAll(list) ? { ok: true, count: count + 1 } : { ok: false, error: 'save fail' };
+  const id = crypto.randomBytes(5).toString('hex');
+  list.push({ id, season, ...step });
+  if (!saveAll(list)) return { ok: false, error: 'save fail' };
+  if (loadState()[season]?.mode === 'off') setOne(season, id);       // onjoin off tha: naya kaam use me aa jaye (jab tak off na karo)
+  return { ok: true, count: count + 1, id };
 }
 
 /** `id` ya "*" (sab). Sirf is season se. @returns {object[]} jo hate */
 function remove(season, id) {
   const all = loadAll();
   const removed = all.filter((s) => s.season === season && (id === '*' || s.id === id));
-  if (removed.length) saveAll(all.filter((s) => !removed.includes(s)));
+  if (removed.length) { saveAll(all.filter((s) => !removed.includes(s))); fixState(season); }
   return removed;
 }
 
@@ -103,7 +175,7 @@ function removeSame(season, like) {
     const hit = all.find((s) => s.season === season && !removed.includes(s) && sameStep(s, l));
     if (hit) removed.push(hit);
   }
-  if (removed.length) saveAll(all.filter((s) => !removed.includes(s)));
+  if (removed.length) { saveAll(all.filter((s) => !removed.includes(s))); fixState(season); }
   return removed;
 }
 
@@ -187,4 +259,4 @@ async function runStep(bot, step, hooks = {}) {
   }
 }
 
-module.exports = { parseTime, validate, loadAll, forSeason, add, remove, removeSame, describe, delChoices, runStep, MAX_STEPS };
+module.exports = { parseTime, validate, loadAll, forSeason, add, remove, removeSame, describe, delChoices, runStep, MAX_STEPS, getMode, selectedId, isActive, activeSteps, setOne, setOff, clearState };

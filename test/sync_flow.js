@@ -73,12 +73,7 @@ async function cmd(commandName, channelId, opts = {}, sub = null) {
   await sleep(20);
   return out;
 }
-async function complete(sub, value) {
-  let out = null;
-  const i = { isAutocomplete: () => true, commandName: 'sync', channelId: 'C1', options: { getFocused: () => ({ name: 'bots', value }), getSubcommand: () => sub }, respond: async (c) => { out = c; } };
-  for (const f of handlers.interactionCreate) await f(i);
-  return out.map((c) => c.value);
-}
+const SY = require('./syncui')(() => handlers);
 async function say(content, channelId) {
   const out = { reacts: [], replies: [] };
   const msg = { author: { bot: false }, content, channelId, member: null, react: async (e) => out.reacts.push(e), reply: async (x) => out.replies.push(unbox(x).content) };
@@ -93,62 +88,52 @@ const log = console.log; const quiet = (on) => { console.log = on ? (...a) => { 
   await boot();
 
   const def = commands.find((c) => c.name === 'sync');
-  assert.deepStrictEqual(def.options.map((o) => o.name), ['on', 'off', 'status']);
-  ok('/sync on|off|status registered');
+  assert.strictEqual(def.options.length, 0, '/sync has no subcommands - it opens the panel');
+  ok('/sync registered as a plain command (panel only, no on/off/status)');
 
-  assert.ok(/OFF/.test(await cmd('sync', 'C1', {}, 'status')));
-  assert.ok(/nahi mila: botx/.test(await cmd('sync', 'C1', { bots: 'bot1,botx' }, 'on')));
-  assert.ok(/tick karo/.test(await cmd('sync', 'C1', { bots: 'bot1' }, 'on')), 'one name -> dropdown');
-  assert.ok(/OFF/.test(await cmd('sync', 'C1', {}, 'status')), 'rejected input changes nothing');
-  assert.ok(/bot1.*bot2/.test(await cmd('sync', 'LOG', { bots: 'BOT1, bot2' }, 'on')));
-  assert.ok(/bot1.*bot2.*bot3/.test(await cmd('sync', 'C1', { bots: 'bot3' }, 'on')), 'on again adds');
-  ok('/sync on: select bots (case/space tolerant), add more, bad input rejected');
-
-  // dropdown: bina naam ke /sync on -> multi-select
-  const openMenu = async (opts = {}) => {
-    let shown = null;
-    const i = { isAutocomplete: () => false, isChatInputCommand: () => true, commandName: 'sync', channelId: 'C1', member: null,
-      options: { getString: (n) => opts[n] ?? null, getSubcommand: () => 'on' }, reply: async (x) => { shown = unbox(x); } };
-    for (const f of handlers.interactionCreate) await f(i);
-    return { x: shown, menu: shown.components[0].toJSON().components[0] };
-  };
-  const pick = async (menu, values) => {
-    let out = null;
-    const i = { isAutocomplete: () => false, isStringSelectMenu: () => true, isChatInputCommand: () => false, customId: 'sync:pick', channelId: 'C1', member: null,
-      values, component: { options: menu.options }, update: async (x) => { out = unbox(x); }, reply: async (x) => { out = unbox(x); } };
-    for (const f of handlers.interactionCreate) await f(i);
-    return out;
-  };
-  await cmd('sync', 'C1', {}, 'off');
-  let { x, menu } = await openMenu({ bots: 'bot2' });
-  assert.ok(x.flags && menu.min_values === 1 && menu.max_values === 4);
-  assert.deepStrictEqual(menu.options.filter((o) => o.default).map((o) => o.value), ['bot2']);
-  ({ menu } = await openMenu());
+  // panel: dropdown + 3 buttons
+  let p = await SY.open();
+  assert.ok(/Sync OFF/.test(SY.text(p)) && p.embeds[0].title === '🔗 /sync', SY.text(p));
+  let menu = SY.menu(p);
+  assert.ok(menu.min_values === 1 && menu.max_values === 4, 'multi-select over all 4 bots');
   assert.deepStrictEqual(menu.options.map((o) => o.value), ['bot1', 'bot2', 'bot3', 'bot4']);
-  let done = await pick(menu, ['bot1']);
-  assert.ok(/kam se kam/.test(done.content) && done.components === undefined, 'one tick -> error, menu stays');
-  done = await pick(menu, ['bot1', 'bot2', 'bot4']);
-  assert.ok(/bot1.*bot2.*bot4/.test(done.content) && !/bot3/.test(done.content) && !done.components.length, done.content);
-  ({ menu } = await openMenu());
-  assert.deepStrictEqual(menu.options.filter((o) => o.default).map((o) => o.value).sort(), ['bot1', 'bot2', 'bot4']);
-  done = await pick(menu, ['bot1', 'bot2', 'bot3']);                       // untick bot4, tick bot3
-  const status = await cmd('sync', 'C1', {}, 'status');
-  assert.ok(/bot1.*bot2.*bot3/.test(status) && !/bot4/.test(status), status);
+  assert.deepStrictEqual(SY.buttons(p).map((b) => [b.custom_id, b.label, !!b.disabled]), [['sync:all', 'All bots', false], ['sync:off', 'Sync OFF', true], ['sync:show', 'Refresh', false]]);
+  ok('/sync opens the panel: dropdown of every bot + All bots / Sync OFF (disabled while OFF) / Refresh');
+
+  // one tick -> error, nothing changes
+  let r = await SY.press('sync:pick', { values: ['bot1'], options: menu.options });
+  assert.ok(/kam se kam/.test(SY.text(r)) && /Sync OFF/.test(SY.text(r)), SY.text(r));
+  assert.ok(/Sync OFF/.test(await SY.status()), 'rejected pick changes nothing');
+  // unknown bot (stale dropdown) -> error
+  r = await SY.press('sync:pick', { values: ['bot1', 'botx'], options: menu.options });
+  assert.ok(/nahi mila: botx/.test(SY.text(r)) && /Sync OFF/.test(await SY.status()));
+  // two ticks -> ON, pink box, OFF button enabled
+  r = await SY.press('sync:pick', { values: ['bot1', 'bot2', 'bot4'], options: menu.options });
+  assert.ok(/Sync ON/.test(SY.text(r)) && /bot1.*bot2.*bot4/.test(SY.text(r)) && !/🔗 \*\*bot3/.test(SY.text(r)), SY.text(r));
+  assert.strictEqual(r.embeds[0].color, require('../src/ui').COLORS.sync);
+  assert.strictEqual(SY.buttons(r).find((b) => b.custom_id === 'sync:off').disabled, false);
+  menu = SY.menu(await SY.open());
+  assert.deepStrictEqual(menu.options.filter((o) => o.default).map((o) => o.value).sort(), ['bot1', 'bot2', 'bot4'], 'ticked = the group');
+  r = await SY.press('sync:pick', { values: ['bot1', 'bot2', 'bot3'], options: menu.options });        // untick bot4, tick bot3
+  assert.ok(/bot1.*bot2.*bot3/.test(SY.text(r)) && !/🔗 \*\*bot4/.test(SY.text(r)), SY.text(r));
   clear(); await say('menu', 'C3');
   assert.deepStrictEqual(of('send'), ['bot1', 'bot2', 'bot3']);
-  ok('/sync on dropdown: tick several bots at once; ticked = group');
+  ok('dropdown: tick several bots at once; ticked = group; untick removes');
 
-  assert.deepStrictEqual((await complete('on', '')).slice(0, 2), ['all', 'bot1']);
-  assert.deepStrictEqual(await complete('on', 'bot1,bo'), ['bot1,bot2', 'bot1,bot3', 'bot1,bot4']);
-  assert.deepStrictEqual(await complete('off', ''), ['all', 'bot1', 'bot2', 'bot3']);
-  ok('autocomplete: comma list; off suggests only synced bots');
+  // refresh keeps state, 'All bots' = every season
+  r = await SY.press('sync:show');
+  assert.ok(/bot1.*bot2.*bot3/.test(SY.text(r)));
+  r = await SY.all();
+  assert.ok(/bot1.*bot2.*bot3.*bot4/.test(SY.text(r)) && /Sync ON/.test(SY.text(r)), SY.text(r));
+  await SY.pick(['bot1', 'bot2', 'bot3']);
+  ok('Refresh keeps the group; All bots syncs every season');
 
   // channel messages: bot1..3 synced, bot4 not
   await flushed(); clear();   // /sync on ke notices nikal jayein
-  let r = await say('/home\nhello', 'C2');
+  r = await say('/home\nhello', 'C2');
   assert.deepStrictEqual(calls.filter((c) => c[2] === '/home').map((c) => c[1]).sort(), ['bot1', 'bot2', 'bot3']);
   assert.strictEqual(calls.length, 6);
-  assert.deepStrictEqual(r.reacts, ['✅']);
+  assert.deepStrictEqual(r.reacts, ['✅', '🔗']);
   await flushed();
   assert.ok(/🔗 SYNC — bot2 se aaya\n`\/home`/.test(text('C1')) && !text('C2') && !text('C4'));
   clear(); await say('solo', 'C4');
@@ -257,24 +242,28 @@ const log = console.log; const quiet = (on) => { console.log = on ? (...a) => { 
   assert.deepStrictEqual(via, { bot1: PX1, bot2: PX2, bot3: PX1 });
   ok('synced /join: saved proxy is kept (never falls back to direct), others use the chosen proxy');
 
-  // off
-  assert.ok(/bot2/.test(await cmd('sync', 'C1', { bots: 'bot2' }, 'off')));
+  // untick -> leaves the group; one left is not allowed; OFF button stops everything
+  r = await SY.pick(['bot1', 'bot3']);
+  assert.ok(/bot1.*bot3/.test(SY.text(r)) && !/🔗 \*\*bot2/.test(SY.text(r)));
   clear(); await say('x', 'C1');
   assert.deepStrictEqual(of('send'), ['bot1', 'bot3']);
-  assert.ok(/ab \*\*OFF\*\*/.test(await cmd('sync', 'C1', { bots: 'bot3' }, 'off')), 'one bot left -> group gone');
-  await cmd('sync', 'C1', { bots: 'all' }, 'on');
-  await cmd('sync', 'C1', {}, 'off');
+  r = await SY.pick(['bot1']);
+  assert.ok(/kam se kam/.test(SY.text(r)), 'one bot left -> refused, group stays');
+  assert.ok(/Sync ON/.test(await SY.status()) && /bot1.*bot3/.test(await SY.status()), 'group unchanged after the refused pick');
+  await SY.all();
+  r = await SY.off();
+  assert.ok(/Sync \*\*OFF\*\* ho gaya/.test(SY.text(r)) && SY.buttons(r).find((b) => b.custom_id === 'sync:off').disabled, SY.text(r));
   clear(); await say('y', 'C1');
   assert.deepStrictEqual(of('send'), ['bot1']);
-  assert.ok(/OFF/.test(await cmd('sync', 'C1', {}, 'status')));
-  ok('/sync off (all or selected) really stops fan-out');
+  assert.ok(/pehle se OFF/.test(SY.text(await SY.off())), 'OFF twice is harmless');
+  ok('Sync OFF / untick really stop fan-out');
 
-  await cmd('sync', 'C1', { bots: 'all' }, 'on');
+  await SY.all();
   await cmd('removeseason', 'C1', { session: 'bot4' });
-  assert.ok(!/bot4/.test(await cmd('sync', 'C1', {}, 'status')));
+  assert.ok(!/bot4/.test(await SY.status()));
   assert.ok(!/sync|bot2.*bot3/i.test(fs.readFileSync(path.join(DIR, 'sessions.json'), 'utf8').replace(/bsb-sync/g, '')));
   await boot();                                             // restart
-  assert.ok(/OFF/.test(await cmd('sync', 'C1', {}, 'status')));
+  assert.ok(/Sync OFF/.test(await SY.status()));
   ok('/removeseason leaves the group; sync is never saved - restart = OFF');
 
   quiet(false);

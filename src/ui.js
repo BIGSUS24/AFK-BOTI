@@ -2,7 +2,7 @@
 
 /** ui.js - bot ke apne messages (command reply, sync, result) ko rang wale box (embed) me badalta hai. Game chat plain rehta hai. */
 
-const COLORS = { ok: 0x57F287, warn: 0xFEE75C, error: 0xED4245, info: 0x5865F2, gone: 0x747F8D, sync: 0xEB459E };
+const COLORS = { ok: 0x57F287, warn: 0xFEE75C, error: 0xED4245, info: 0x5865F2, gone: 0x747F8D, sync: 0xEB459E, macro: 0x9B59B6 };
 const LEVELS = [
   { color: COLORS.error, word: 'Error', icons: ['❌', '⛔', '🔴', '💀'] },
   { color: COLORS.warn, word: 'Dhyan do', icons: ['⚠', '⏳', '▶', '🟠', '🔕'] },
@@ -21,7 +21,8 @@ function one(text, label) {
   const level = LEVELS.find((l) => l.icons.some((x) => icon.startsWith(x))) || { color: COLORS.info, word: 'Info' };
   const body = (m ? text.slice(m[0].length) : text).replace(/^sync: /, '');
   const title = level.color === COLORS.sync ? '🔗 SYNC' : `${icon} ${label || level.word}`;
-  return { embed: { title, description: fit(body), color: level.color } };
+  const color = label === '/macro' && level.color !== COLORS.sync ? COLORS.macro : level.color;      // /macro ke saare box purple (icon se pata chalta hai ok/error)
+  return { embed: { title, description: fit(body), color } };
 }
 
 /** text -> [{embed}] ; reply ke neeche wali "sync:" line apne alag (pink) box me. */

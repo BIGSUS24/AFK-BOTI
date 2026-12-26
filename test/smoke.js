@@ -83,6 +83,19 @@ async function main() {
     ok('3 full cycles run, then it gives up with both errors');
   }
 
+  // 4b) /reconnect = ek hi cycle: har transport ek baar, wait nahi, phir ALL_CYCLES_FAILED
+  {
+    const b = fresh();
+    const calls = []; const msgs = [];
+    b._info = (m) => msgs.push(String(m));
+    b._runVersionAttempts = async ({ transport }) => { calls.push(transport); throw fail('No answer', { code: 'NO_ANSWER' }); };
+    await assert.rejects(b._smartConnect(1), (e) => e.code === 'ALL_CYCLES_FAILED' && /All 1 cycle failed/.test(e.message));
+    assert.deepStrictEqual(calls, ['raknet', 'nethernet']);
+    assert.ok(!msgs.some((m) => /next cycle in/.test(m)), 'no cycle back-off wait');
+    assert.ok(msgs.some((m) => /Cycle 1\/1/.test(m)));
+    ok('single-try mode (cycles=1): one pass over both transports, no retry, no wait');
+  }
+
   // 5) kick = fatal, never swaps
   {
     const b = fresh();

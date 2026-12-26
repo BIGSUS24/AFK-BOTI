@@ -66,6 +66,7 @@ async function boot() {
   for (const b of Object.values(inst)) b.inventory = { slots: [{ network_id: 9 }] };
 }
 /** Slash command; returns the raw reply payload. */
+const SY = require('./syncui')(() => handlers);
 async function cmd(commandName, channelId, opts = {}, sub = null) {
   let out = null;
   const set = async (x) => { out = x; };
@@ -93,7 +94,7 @@ const log = console.log;
   await boot();
   for (const b of Object.values(inst)) b.inventory = { slots: [{ network_id: 9 }] };
 
-  assert.deepStrictEqual(commands.find((c) => c.name === 'onjoin').options.map((o) => o.name), ['add', 'list', 'del']);
+  assert.deepStrictEqual(commands.find((c) => c.name === 'onjoin').options.map((o) => o.name), ['add', 'list', 'panel', 'del']);
   assert.ok(/kam se kam ek/.test(await oj('C1', 'add', {})));
   assert.ok(/ek saath nahi/.test(await oj('C1', 'add', { cmd: '/x', inv: 0 })));
   assert.ok(/time/.test(await oj('C1', 'add', { cmd: '/x', time: 'abc' })));
@@ -192,7 +193,7 @@ const log = console.log;
   assert.deepStrictEqual(kinds(), ['send:/loop']);
   ok('saved steps survive a restart');
 
-  await cmd('sync', 'C1', { bots: 'all' }, 'on');
+  await SY.all();
   const added = await cmd('onjoin', 'C1', { cmd: '/both', time: '0' }, 'add');
   assert.deepStrictEqual(stored().map((s) => `${s.season}:${s.cmd}`).sort(), ['bot1:/both', 'bot1:/loop', 'bot2:/both']);
   assert.strictEqual(added.embeds.length, 2);
@@ -202,7 +203,7 @@ const log = console.log;
   await oj('C1', 'add', { cmd: '/both', time: '0' });
   await oj('C1', 'del', { step: '*' });
   assert.deepStrictEqual(stored(), []);
-  await cmd('sync', 'C1', {}, 'off');
+  await SY.off();
   await oj('C2', 'add', { cmd: '/gone' });
   await cmd('removeseason', 'C1', { session: 'bot2' });
   assert.deepStrictEqual(stored(), []);
@@ -211,8 +212,8 @@ const log = console.log;
   // ── boxes ──
   const bad = await cmd('guiclick', 'ZZ', { slot: 1 });
   assert.ok(bad.flags && bad.content === '' && bad.embeds[0].color === ui.COLORS.error && bad.embeds[0].title === '❌ /guiclick');
-  const good = await cmd('sync', 'C1', {}, 'status');
-  assert.ok(good.embeds[0].title === '🔗 SYNC' && good.embeds[0].color === ui.COLORS.sync);
+  const good = await SY.open();                                              // bot2 hat chuka: sirf 1 season -> sync nahi ban sakta
+  assert.ok(good.embeds[0].title === '🔗 /sync' && good.embeds[0].color === ui.COLORS.gone && /kam se kam \*\*2\*\*/.test(good.embeds[0].description), 'sync panel box');
   clear(); inst.bot1.emit('chat', { type: 'chat', sender: 'Steve', message: 'hi' }); await flushed();
   assert.ok(sent.some((s) => s.m.content === '**Steve**: hi' && !s.m.embeds), 'game chat stays plain');
   const big = Array.from({ length: 12 }, () => ({ title: 't', description: 'x'.repeat(1500) }));

@@ -1,7 +1,5 @@
 # bedrock-smart-bot
 
-![Verified](https://img.shields.io/badge/Verified-%E2%9C%85-2ea44f)
-
 Multi-bot Minecraft Bedrock client. Discord se full control, RakNet + NetherNet smart switch.
 Node **24+** chahiye (`bedrock-protocol` 3.61), install ke time `git` bhi (prismarine-xbox-services GitHub se aata hai).
 
@@ -27,43 +25,79 @@ Discord bot invite karte time scopes: `bot` + `applications.commands`, aur Devel
 | `/login [name]` | **Sirf Microsoft login** (server join nahi). Is channel ko season se link kar deta hai - channel pehle se linked nahi hai to `name` daalo, season ban ke yahin link ho jayega. Login ke turant baad env-string file log channel me aati hai |
 | `/join address [port]` | server join (default port 19132). Pehli baar Microsoft login link channel + log channel me aata hai |
 | `/leave` | server chhodta hai |
+| `/reconnect` | Saved server + **same proxy** par wapas join. Retry ke saare cycles khatam hone ke baad ya `/leave` ke baad bhi chalta hai. Reply me bot, server aur proxy dikhta hai. Sync ON ho to har bot apne saved server/proxy par judta hai |
 | `/setlogchannel` | is channel me logs: login link, transport swap, errors |
 | `/guiclick action slot` | `action:gui` = khule GUI ka slot click, `action:inv` = inventory item use (0-8 hotbar, 9-35 pehle hotbar me move). GUI khula ho par content slow aa raha ho to 3s tak khud wait karta hai. Slot suggestions me asli item naam aate hain |
+| _GUI buttons_ | Bot ke game me GUI khulte hi (jaise `/tpaccept` ke baad) **bot ke channel me** us GUI ke har named slot ka **button** aata hai (`13: Sell All`) - wahi blue "🪟 GUI" box me, alag message nahi - button dabao to bot wahi slot click karta hai (`/guiclick` jaisa). 25 se zyada slot ho to dropdown. GUI band/badal jaye to purane buttons kuchh nahi karte. GUI badal jaye to naye buttons aate hain. Sirf us ek bot par chalta hai, macro ya `/onjoin` chalte waqt buttons nahi aate aur click nahi hota (unka apna click chal raha hota hai). Result box ka title `/guiclick` |
 | `/setguilog` | Saare seasons ke bots ki GUI info is channel me (sirf named slots + slot number, colour code/emoji hata ke) |
-| `/guilog on|off [session]` | GUI info printing on/off (saare seasons ya ek season) |
 | `/refresh [session]` | Bot mar gaya ho to respawn (death-screen request, server na bole to client-ready), khula GUI ho to close. Zinda bot + koi GUI nahi = kuch nahi karta |
+| `/hit [on\|off] [session]` | **Auto-hit**: har **1.5s** left-click - **3 block** tak ka paas wala mob ki taraf mud ke maarta hai (player ko kabhi nahi). Dobara `/hit` = band. Card me **Start/Stop** button; ON/OFF log channel me. Restart / rejoin ke baad bhi chalu rehta hai. `HIT_INTERVAL_MS`, `HIT_REACH` env se badlo. |
+| `/status [session]` | Is season ke bot ki poori status: **username**, **server**, **proxy**, **uptime**, **potion** (naam + level + bacha time), **Alive / Dead** (+ hp), **inventory** (kitne/36 slot bhare, FULL, haath ka item, sabse zyada 5 items), aur mods ✅ on / ❌ off: Auto-hit, Macro, OnJoin, /sc, GUI log, Sync, Role lock. Sirf dikhata hai, kuchh badalta nahi |
 | `/removeseason` | delete a season |
 | `/seasons` | **Dashboard embed**: total / online / offline + combined uptime; har season ka account name, server (+transport, version), proxy (location + ip:port, password kabhi nahi), uptime, channel. Log boxes ke footer me bhi account • server • proxy • uptime aata hai; disconnect pe "Session uptime" dikhta hai |
 | `/sc set user cmd action x y z [block]` | **Chat trigger** - **season-wise**: jis season ke channel me `/sc set` chalaya, wahi bot us sc pe chalta hai (doosre seasons pe nahi). Kai sc ek saath saved ho sakte hain; same season+user+cmd dobara = update. `user` = Minecraft username, `cmd` = game-chat command (plain text, "/" se shuru nahi). `action:click` = (x y z) block pe right-click; **x y z khali chhodo to bot jahan dekh raha hai wahi click karta hai (aim-click)** - bot ke paas world map nahi, isliye nazar ki seedh me 5 block tak ek-ek block khali haath se click karke dekhta hai aur jis block ne server se response diya wahi target (hotbar me ek slot khali chahiye; kaam ke baad purana slot wapas). Aim set karne ke liye bot ko block ki taraf dekhne do (jaise /tpahere se) (lever / trapdoor / door / button / chest / spawner). `action:place` = inventory ka `block` (suggestions me bot ke inventory ke items) place karta hai. `.auth_cache/sc.json` me list save hoti hai, restart ke baad khud load hoti hai |
 | `/sc run action x y z [block]` | Wahi action **abhi ek baar**, JSON me **save nahi** hota - chest / spawner jaisi one-time access ke liye. Season ke channel me chalao (ya sirf ek season ho). Container khule to result box me "GUI khula" aata hai, phir `/guiclick` / gui log se slots |
 | `/sc del [sc]` | saved sc delete. `sc` option me naam suggest hote hain (`user → cmd · action @ x y z`, + "Sabhi"); sirf ek saved ho to option khali chhod sakte ho |
-| `/onjoin add|list|del` | Server join / reconnect ke baad apne aap command, inventory item use, GUI click. Details neeche |
-| `/sync on|off|status [bots]` | Seasons ko jodo (`bots:all` ya `bot1,bot3`) - ek ke channel ka command sab synced bots par chalta hai. Details neeche |
+| `/onjoin add|list|panel|del` | Server join / reconnect ke baad apne aap command, inventory item use, GUI click. Details neeche |
+| `/macro set|add|show|list|del|run|status|stop` | Saved kaamon ki list. `/macro run` ek menu kholta hai: macro chuno, phir trigger - One time / After full inventory / Loop / In-game chat. Details neeche |
+| `/sync` | Panel khulta hai: bots chuno (dropdown) ya **All bots**, **Sync OFF** button - ek ke channel ka command sab synced bots par chalta hai. Details neeche |
 
 ## /onjoin - join hote hi apne aap
 - `/onjoin add cmd:/server survival time:3s` - command ya chat.
 - `/onjoin add inv:0 gui:13 time:3s` - inventory slot 0 ka item use, GUI khulne par slot 13 click. Sirf `gui:` bhi chalta hai (menu ke andar menu).
 - `/onjoin list`, `/onjoin del step:` (suggestions + "Sabhi").
+- `/onjoin panel` - buttons wala panel: season ke saved kaam, **chalu = 🟢 green, band = 🔴 red**. Kaam par click = wahi ON (ek time par ek hi), baaki OFF; **Onjoin OFF** = is bot ka onjoin band (kaam saved rehte hain); **OFF — all bots** = sabhi bots ka onjoin band. Click ke baad panel apne aap refresh. Onjoin OFF ho aur naya `/onjoin add` karo to naya wahi ON ho jata hai (jab tak OFF na karo). Kuchh chuna nahi = purana tarika (saare saved kaam chalte hain). Chuna hua kaam delete ho to onjoin OFF. Selection har bot ka apna hai (sync nahi hota), "all bots" ke siva. Chalte onjoin me click karo to bache hue kaam ruk jate hain.
 - Har season ka apna list (max 10), restart ke baad bhi. `time` = pichhle kaam ke baad (pehla: join ke baad), default 3s.
 - GUI 5s me na khule to ⏳ message aata hai, par bot wait karta rehta hai aur GUI khulte hi click bhejta hai (5 min tak khula hi na to fail, aage ke kaam ruk jate hain). Normal me har join / reconnect par 3s (apna `time`) baad chalta hai. Bot 5 min me 3 baar rejoin ho chuka ho to uske baad har 2 minute me ek baar (rukta nahi). Bot server me ruk jaye to kaam wahin khatam.
 - `/sync` on ho to `add` / `del` synced bots par bhi.
+
+## /macro - kaamon ki list ek saath (season-wise, restart ke baad bhi saved)
+```
+/macro set name:try
+/macro add name:try action:cmd value:/warp farm
+/macro add name:try action:inv value:0          # inventory slot 0 ka item use (jaise compass)
+/macro add name:try action:gui value:2          # khule GUI ka slot 2 click
+/macro add name:try action:putinv value:all     # inventory ka saman GUI me daalo
+/macro run                                      # menu: 1) macro chuno  2) trigger chuno (neeche dekho)
+/macro status      /macro stop      /macro show name:try      /macro del name:try step:...
+```
+
+**`/macro run` menu** (sirf tumhe dikhta hai): pehle dropdown me macro ka naam chuno -> uske neeche trigger dropdown aata hai:
+- ▶️ **One time** - abhi ek baar chalao.
+- 🎒 **After full inventory** - inventory full hote hi chalao.
+- 🔁 **Loop** - chhota form: delay (`5s`, `30s`, `1m`, kam se kam 2s). Round khatam hone ke itne baad dobara.
+- 💬 **In-game chat** - chhota form: player ka naam + command. Wo player game chat me exactly wahi likhe to macro chalega (restart ke baad bhi saved).
+
+- **action**: `gui` (value = slot number) · `inv` (value = inventory slot 0-35) · `putinv` (value = `all` = slots 9-35, ek slot jaise `12`, range `9-35`, ya item ka naam jaise `diamond`) · `rclick` (value = `x y z`, ya `aim` = jahan bot dekh raha hai) · `cmd` (value = command / chat) · `wait` (value = `10s`) · `close` (value = `-`).
+- `/macro add` me `value` zaroori option hai, isliye action chunte hi Discord agle option par le jata hai. Value ke suggestions: putinv me `all`, har slot (item ke naam ke saath) aur item naam; inv me slots; gui me khule GUI ke slots.
+- **Har step ke beech apne aap 2s** (thoda random +-20%, anti-cheat ke liye). Pehla step turant. `time:3s` se us step se pehle ka wait badlo. Do clicks ke beech kam se kam 0.25s.
+- **GUI na khule** (`gui` / `putinv` step): 5s baad message, phir yaad dilata hai, **2 min tak wait**. Tab bhi na khule to **step 1 se dobara** (message ke saath). Lagatar 10 baar aisa ho to macro band + message.
+- **Koi aur step fail ho** (jaise item nahi mila) to macro ruk jata hai aur log channel me batata hai.
+- **Messages** (macro ke saare box **purple** hain): pehla round, errors, GUI wait/restart aur har 10 round ka summary **log channel** me (`/setlogchannel`; set na ho to season ke channel me). Beech ke rounds chup rehte hain.
+- `/macro stop` = sab kuchh: chalta macro, loop, inventory-full wait aur chat triggers (trigger `paused` dikhte hain, `/macro run` menu → In-game chat se wapas chalu).
+- Ek bot par ek time pe ek hi macro. `/onjoin` chal raha ho to macro uske baad shuru.
+- **Bot disconnect ho to macro (loop bhi) ruk jata hai** (log channel me message) aur rejoin ke baad apne aap wapas **nahi** chalta - dobara `/macro run` karo.
+- **Macro chal raha ho to `/guiclick` nahi chalta**: "pehle `/macro stop`, phir `/guiclick`" error aata hai. Synced `/guiclick` me jis bot par macro chal raha ho use skip karke baaki par chalta hai.
+- Loop (`every` / `full`) restart ke baad apne aap shuru nahi hote (safe); chat triggers saved rehte hain.
+- `/sync` ke saath: `set`, `add`, `del`, `run`, `stop` sab synced bots par (har bot ki apni copy).
+- Anti-cheat timing env se badal sakte ho: `MACRO_GAP_MS` (2000), `MACRO_JITTER` (20 %), `MACRO_GUI_LIMIT_MS` (120000), `MACRO_MAX_RESTARTS` (10), `MACRO_SUMMARY_EVERY` (10).
 
 ## Rang wale box
 Command reply, sync, result aur log messages box me aate hain (hara = hua, lal = error, peela = dhyan do, gulabi = sync). Game chat plain rehta hai.
 
 ## /sync - ek command, sab bots
-- `/sync on` (bots khali) - dropdown khulta hai, jitne bots chahiye tick karo; jo tick hain wahi group. Ek hi naam do to bhi yahi dropdown khulta hai.
-- `/sync on bots:all` ya `bots:bot1,bot3` - group banata hai (dobara `on` = aur bots add). `all` = abhi jo seasons hain; baad me bana season khud nahi judta.
-- `/sync off` - poora band. `/sync off bots:bot2` - sirf bot2 hata. 2 se kam bache to sync band.
-- `/sync status` - kaun synced hai.
-- **Sync hota hai:** `/join`, `/leave`, `/guiclick`, `/refresh`, `/sc set`, `/sc run`, `/sc del`, `/onjoin`, aur season channel me type kiya har message (`/cmd` aur normal chat dono).
-- **Sync nahi hota:** `/newseason`, `/login`, `/removeseason`, `/setlogchannel`, `/setguilog`, `/guilog`, `/seasons`.
+- `/sync` - panel khulta hai: dropdown me jitne bots chahiye tick karo (2 ya zyada) - jo tick hain wahi group; dobara kholo to purane tick dikhte hain, untick = group se hata.
+- **All bots** button - abhi jo seasons hain sab jud jate hain (baad me bana season khud nahi judta). **Sync OFF** button - poora band. 2 se kam bache to sync nahi ban sakta. **Refresh** - panel ki halat dobara dikhata hai.
+- Panel me hi dikhta hai kaun synced hai (🔗) aur kaun online (🟢).
+- **Sync hota hai:** `/join`, `/leave`, `/reconnect`, `/guiclick`, `/refresh`, `/sc set`, `/sc run`, `/sc del`, `/onjoin`, aur season channel me type kiya har message (`/cmd` aur normal chat dono).
+- **Sync nahi hota:** `/newseason`, `/login`, `/removeseason`, `/setlogchannel`, `/setguilog`, `/seasons`.
 - `session:` option doge to command sirf usi bot par chalega. Season ke bahar wale channel se chala command sync nahi hota.
+- **Sync ON pehchan:** in commands ke reply ke neeche `🔗 SYNC ON · bot1, bot2 sab par chalega` likha aata hai (`session:` do to "sirf bot1 par chala"), season channel ke message par 🔗 reaction lagta hai, aur log box ke footer me `🔗 sync`.
 - Saathi bot ka result uske apne channel me, saath me "🔗 sync: bot1 se aaya". Offline bot skip hota hai aur bataya jata hai (`/join` / `/leave` offline par bhi chalte hain).
-- `/sc set` synced ho to har bot ke liye alag copy save hoti hai (offline bot ki bhi); `/sync off` ke baad bhi ye copies rehti hain. `/sc del` wahi user+cmd saare synced bots se hatata hai ("Sabhi" = synced bots ke saare sc). x y z khali ho to har bot apni nazar wala block click karta hai.
+- `/sc set` synced ho to har bot ke liye alag copy save hoti hai (offline bot ki bhi); Sync OFF ke baad bhi ye copies rehti hain. `/sc del` wahi user+cmd saare synced bots se hatata hai ("Sabhi" = synced bots ke saare sc). x y z khali ho to har bot apni nazar wala block click karta hai.
 - `/join`: bots 3-3 second ke gap se judte hain. Jis bot ka proxy pehle se saved hai wo apna hi use karta hai; baaki command wala proxy (ya direct).
 - `/guiclick slot:5` har bot par slot 5 dabata hai - inventory/GUI alag ho to alag item dabega.
-- Sync **save nahi hota**: bot restart ke baad OFF, dobara `/sync on` karo.
+- Sync **save nahi hota**: bot restart ke baad OFF, dobara `/sync` panel se bots chuno.
 
 **/sc kaise kaam karta hai:** configured player game chat me exactly `cmd` bheje (jaise `pull`) to bot turant block ki taraf muda, aur uske us face pe click karta hai jo bot ki taraf hai (`click_block`). `place` me block pehle hotbar me aata hai (inventory se move + select), phir (x y z) wale block ke us face pe lagta hai - yaani **x y z = jis block pe click/place hoga**, naya block uske bot-wale side pe aata hai. Click se pehle bot block ke center ki taraf mudta hai (rotation frame bhejke ~150ms ruka rehta hai, taaki server ko aim dikhe; pehle se aim me ho to wait nahi), aur click me eye position bhejta hai (bot.pos feet hai ya eye, khud pehchanta hai). Modern server pe aim `player_auth_input` se jata hai, 1.21.80 se purane pe legacy `move_player` se. Bot block se max 6 blocks door ho sakta hai, warna error aata hai. Click ke baad bot 0.9s tak server ka response sunta hai (`update_block` / `level_sound_event` block ke paas) aur Discord box me batata hai; kuch na aaye to warning aati hai. **Coords ke liye Java F3 ki "Targeted Block" line lo** (crosshair wala block) - "Block:" line tumhari apni position hai. `SC_DEBUG=1` se click ka exact packet console me print hota hai. Sender chat packet ke structured field se pehchana jata hai (`chat` -> source_name, `chat.type.text` -> parameters[0]). Jin servers pe chat ek formatted line aati hai (`MEMBER name [🍪 COOKIE]» message`) wahan line pehle `»` pe kati jaati hai: left = server ka prefix (rank + naam, `[tags]` aur colour codes hata kar), right = message; naam prefix ka aakhri hissa hona chahiye (rank = sirf pehla word). Message ke andar naam dhoondha nahi jata. Debug: `SC_DEBUG=1` se har chat event ka raw type/sender/message console me print hota hai. Doosre players, galat/inexact command, whisper, bot ke apne messages aur 2s ke andar duplicate events ignore hote hain. Result season channel me ek box me aata hai. Har sc apne season ke bot ka hota hai: sirf wahi bot us chat command par action chalata hai.
 
