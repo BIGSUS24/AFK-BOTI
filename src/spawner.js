@@ -1,0 +1,288 @@
+'use strict';
+
+/**
+ * spawner.js - "/spawner": virtual spawner ka loot best /orders buyer ko bechna, loop me.
+ *
+ *   1. spawner pe right-click (saved x y z; na ho to aim-click - jo block mila wo save ho jata hai)
+ *   2. GUI: "Spawner Storage"   3. GUI: "Spawner" (Collect your loot) -> loot inventory me   4. GUI band
+ *   5. `/orders <item>` -> har order ka lore padho, sabse zyada ₹/each wala (jisme abhi maal chahiye) chuno
+ *   6. loot GUI me daalo -> Deliver -> Confirm -> GUI band. Phir se 1.
+ *
+ * Buttons NAAM se dhoondhe jaate hain (slot number se nahi) - "Sell All" / "Drop Loot" kabhi click nahi hote.
+ * Item ids pe bharosa nahi (Geyser + purana minecraft-data = bone "paper" dikhta hai): loot = order ke icon jaisa network_id.
+ * Live-tested: BattlePie survival, 170 Skeleton Spawners, `/orders bone` (2026-12-26).
+ */
+
+const gui = require('./gui');
+const sc = require('./sc');
+
+const num = (k, d) => (Number.isFinite(Number(process.env[k])) && process.env[k] !== '' && process.env[k] !== undefined ? Number(process.env[k]) : d);
+const T = {
+  gap: () => num('SPAWNER_GAP_MS', 5000),           // ek round ke baad itna ruko
+  gui: () => num('SPAWNER_GUI_MS', 8000),           // GUI khulne / badalne ka max wait
+  put: () => num('SPAWNER_PUT_MS', 250),            // har stack GUI me daalne ke beech
+  settle: () => num('SPAWNER_SETTLE_MS', 1000),     // loot inventory me aane ka time
+  maxFails: () => num('SPAWNER_MAX_FAILS', 5),      // lagatar itne round fail = band
+  minPrice: () => num('SPAWNER_MIN_PRICE', 1),      // isse sasta order kabhi nahi (₹0.01 waale orders me loot na lute)
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ── Text: colours, icons, small caps (ᴅᴇʟɪᴠᴇʀ) -> plain lowercase ──────────────────────────────────────
+const SMALL = { ᴀ: 'a', ʙ: 'b', ᴄ: 'c', ᴅ: 'd', ᴇ: 'e', ғ: 'f', ɢ: 'g', ʜ: 'h', ɪ: 'i', ᴊ: 'j', ᴋ: 'k', ʟ: 'l', ᴍ: 'm', ɴ: 'n', ᴏ: 'o', ᴘ: 'p', ǫ: 'q', ʀ: 'r', ꜱ: 's', ᴛ: 't', ᴜ: 'u', ᴠ: 'v', ᴡ: 'w', ʏ: 'y', ᴢ: 'z' };
+const norm = (s) => gui.cleanLabel(s).replace(/[ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡʏᴢ]/g, (c) => SMALL[c]).toLowerCase();
+
+function loreOf(item) {
+  const root = item?.extra?.nbt?.nbt?.value ?? item?.raw?.extra?.nbt?.nbt?.value ?? null;
+  const l = root?.display?.value?.Lore?.value?.value;
+  return Array.isArray(l) ? l.map((x) => gui.cleanLabel(x)) : [];
+}
+
+/** "1.47K" -> 1470, "₹9.91M" -> 9910000, "0.5" -> 0.5. Galat -> NaN. */
+const MULT = { '': 1, k: 1e3, m: 1e6, b: 1e9, t: 1e12, q: 1e15, qi: 1e18 };
+function amount(s) {
+  const m = /^\s*₹?\s*([\d.,]+)\s*(qi|[kmbtq])?\s*$/i.exec(String(s ?? ''));
+  return m ? Number(m[1].replace(/,/g, '')) * MULT[(m[2] || '').toLowerCase()] : NaN;
+}
+
+/**
+ * Orders GUI ka ek slot -> { slot, who, item, price, left, nid } ya null.
+ * Lore: ["200K Bone", "₹55 each", "", "183.59K/200K Delivered", "₹9.91M/₹11M Paid", "", "Click to deliver ..."]
+ */
+function parseOrder(it, slot) {
+  if (gui.isEmptySlot(it)) return null;
+  const lines = loreOf(it);
+  const head = /^([\d.,]+(?:qi|[kmbtq])?)\s+(.+)$/i.exec(lines[0] || '');
+  const price = lines.map((l) => /^₹\s*([\d.,]+(?:qi|[kmbtq])?)\s+each$/i.exec(l)).find(Boolean);
+  const del = lines.map((l) => /^([\d.,]+(?:qi|[kmbtq])?)\s*\/\s*([\d.,]+(?:qi|[kmbtq])?)\s+delivered$/i.exec(l)).find(Boolean);
+  if (!head || !price || !del) return null;
+  const left = amount(del[2]) - amount(del[1]);
+  return { slot, who: gui.cleanLabel(gui.itemDisplayName(it)), item: head[2].trim().toLowerCase(), price: amount(price[1]), priceText: `₹${price[1]}`, left, nid: Number(it.network_id) };
+}
+
+/** Sabse zyada ₹/each wala order jisme abhi maal chahiye (barabar ho to jisme zyada jagah). Sirf exact item ("bone", "bone block" nahi). */
+function bestOrder(slots, item, minPrice = T.minPrice()) {
+  const want = String(item).trim().toLowerCase();
+  return (slots || []).map(parseOrder)
+    .filter((o) => o && o.item === want && o.price > 0 && o.price >= minPrice && o.left > 0)
+    .sort((a, b) => b.price - a.price || b.left - a.left)[0] || null;
+}
+
+/** Khule GUI me wo slot jiska naam ya lore `re` se mile. -1 = nahi. */
+function findSlot(oc, re) {
+  return (oc?.slots || []).findIndex((it) => !gui.isEmptySlot(it) && !isDanger(it) && [gui.itemDisplayName(it), ...loreOf(it)].some((t) => re.test(norm(t))));
+}
+
+/** Fail-safe: in naam / lore wale button KABHI click nahi hote (loot bechna / girana / spawner bechna). */
+const DANGER = /sell|drop|\bxp\b|pick ?up|break|remove/;
+const isDanger = (it) => !gui.isEmptySlot(it) && !parseOrder(it, 0) && [gui.itemDisplayName(it), ...loreOf(it)].some((t) => DANGER.test(norm(t)));   // order ka naam player ka hai ("xXdropXx's Order") - wo check nahi
+
+/** Confirm screen ka payout: "(₹149.76K)" -> 149760. Nahi mila = NaN. */
+function payoutOf(it) {
+  const m = loreOf(it).map((l) => /^\(?\s*(₹\s*[\d.,]+(?:qi|[kmbtq])?)\s*\)?$/i.exec(l)).find(Boolean);
+  return m ? amount(m[1].replace(/\s+/g, '')) : NaN;
+}
+
+const RE = {
+  storage: /^spawner storage$/,
+  collect: /collect your loot/,
+  deliver: /click to deliver the items placed above/,
+  confirm: /^click to deliver items$/,
+};
+
+/** GUI me `pick(oc)` >= 0 hone tak ruko. @returns {number} slot, -1 = time khatam / ruk gaye */
+async function waitSlot(bot, pick, alive, ms = T.gui()) {
+  const end = Date.now() + ms;
+  while (Date.now() < end && alive() && bot.connected) {
+    const oc = bot.getOpenContainer?.();
+    const i = oc ? pick(oc) : -1;
+    if (i >= 0) { await sleep(150); return i; }
+    await sleep(100);
+  }
+  return -1;
+}
+
+/** "You delivered 2304 Bone and received ₹149.76K" */
+function watchDelivered(bot, ms) {
+  return new Promise((resolve) => {
+    const onChat = (c) => {
+      const t = gui.cleanLabel([c?.message, ...(c?.parameters || [])].join(' '));
+      const m = /you delivered\s+([\d.,]+(?:qi|[kmbtq])?)\s+.+?\s+and received\s+(₹\s*[\d.,]+(?:qi|[kmbtq])?)/i.exec(t);
+      if (m) { done(); resolve({ count: amount(m[1]), money: m[2].replace(/\s+/g, ''), moneyValue: amount(m[2]) }); }
+    };
+    const timer = setTimeout(() => { done(); resolve(null); }, ms);
+    function done() { clearTimeout(timer); bot.removeListener('chat', onChat); }
+    bot.on('chat', onChat);
+  });
+}
+
+/**
+ * Ek poora round. Never throws.
+ * cfg: { pos?:{x,y,z}, item:'bone' }   hooks: alive(), locked(fn), onFound(pos) - aim-click ne spawner dhoondha
+ * @returns {{ok:true, empty?:true, order?, delivered?, pos?} | {ok:false, error, step} | {cancelled:true}}
+ */
+async function round(bot, cfg, hooks = {}) {
+  const alive = hooks.alive || (() => true);
+  const locked = hooks.locked || ((fn) => fn());
+  const item = String(cfg.item || 'bone').trim().toLowerCase();
+  let step = 'start';
+  const fail = (error) => ({ ok: false, error, step });
+  const gone = () => !alive() || !bot.connected;
+  const close = async () => { if (bot.getOpenContainer?.()) { await bot.closeContainer(); await sleep(300); } };
+  const click = async (slot, what) => {
+    const it = bot.getOpenContainer?.()?.slots?.[slot];
+    if (isDanger(it)) return `${what}: slot ${slot} ("${norm(gui.itemDisplayName(it))}") sell/drop jaisa button hai - click NAHI kiya (fail-safe)`;
+    const r = await locked(() => gui.clickSlotOnce(bot, slot));
+    if (!r) return 'cancelled';
+    return r.ok ? null : `${what} click fail: ${r.error || r.status}`;
+  };
+  try {
+    if (!bot.connected) return fail('bot connected nahi hai');
+
+    step = 'spawner';
+    const pos = cfg.pos || null;
+    const hit = await locked(async () => { await close(); return sc.runAction(bot, pos ? { action: 'click', ...pos } : { action: 'click' }); });
+    if (!hit) return { cancelled: true };
+    if (!hit.ok) return fail(`spawner right-click: ${hit.error}`);
+    const found = !pos && hit.target ? hit.target : null;
+    if (found) hooks.onFound?.(found);
+
+    step = 'storage';
+    let i = await waitSlot(bot, (oc) => findSlot(oc, RE.storage), alive);
+    if (gone()) return { cancelled: true };
+    if (i < 0) return fail('spawner ka GUI nahi khula (bot spawner ko dekh/ pahunch nahi pa raha?)');
+    let e = await click(i, 'Spawner Storage'); if (e) return e === 'cancelled' ? { cancelled: true } : fail(e);
+
+    step = 'collect';
+    i = await waitSlot(bot, (oc) => findSlot(oc, RE.collect), alive);
+    if (gone()) return { cancelled: true };
+    if (i < 0) return fail('storage GUI me "Spawner / Collect your loot" button nahi mila');
+    e = await click(i, 'Collect loot'); if (e) return e === 'cancelled' ? { cancelled: true } : fail(e);
+    await sleep(T.settle());
+    await locked(close);
+
+    step = 'orders';
+    if (gone()) return { cancelled: true };
+    await locked(async () => { bot.send(`/orders ${item}`); return true; });
+    i = await waitSlot(bot, (oc) => (bestOrder(oc.slots, item) || (oc.slots || []).some((s, k) => parseOrder(s, k)) ? 0 : -1), alive);
+    if (gone()) return { cancelled: true };
+    if (i < 0) return fail(`\`/orders ${item}\` ka GUI nahi khula`);
+    const order = bestOrder(bot.getOpenContainer()?.slots, item);
+    if (!order) { await locked(close); return fail(`**${item}** ka koi order nahi jisme abhi maal chahiye (price > 0)`); }
+    const loot = () => (bot.inventory?.slots || []).slice(0, 36).map((s, k) => (!gui.isEmptySlot(s) && Number(s.network_id) === order.nid ? k : -1)).filter((k) => k >= 0);
+    if (!loot().length) { await locked(close); return { ok: true, empty: true, order, pos: found }; }
+    e = await click(order.slot, 'order'); if (e) return e === 'cancelled' ? { cancelled: true } : fail(e);
+
+    step = 'deliver';
+    const dSlot = await waitSlot(bot, (oc) => findSlot(oc, RE.deliver), alive);
+    if (gone()) return { cancelled: true };
+    if (dSlot < 0) return fail('"Deliver Items" GUI nahi khula');
+    let put = 0; let items = 0; let bad = '';
+    const used = new Set();
+    for (const src of loot()) {
+      if (gone()) return { cancelled: true };
+      if (items >= order.left) break;                                      // order me jitna chahiye usse zyada nahi - baaki agle order ko
+      const oc = bot.getOpenContainer();
+      if (!oc) return fail('Deliver GUI beech me band ho gaya');
+      const dest = (oc.slots || []).findIndex((s, k) => !used.has(k) && gui.isEmptySlot(s));
+      if (dest < 0) break;                                                 // GUI full - baaki agle round
+      used.add(dest);
+      const r = await locked(() => gui.putInvSlot(bot, src, dest));
+      if (!r) return { cancelled: true };
+      if (r.ok) { put++; items += r.count || 0; } else bad ||= r.error || 'fail';
+      await sleep(T.put());
+    }
+    if (!put) return fail(`ek bhi stack GUI me nahi gaya${bad ? ` (${bad})` : ''}`);
+    await sleep(300);
+    e = await click(dSlot, 'Deliver'); if (e) return e === 'cancelled' ? { cancelled: true } : fail(e);
+
+    step = 'confirm';
+    i = await waitSlot(bot, (oc) => findSlot(oc, RE.confirm), alive);
+    if (gone()) return { cancelled: true };
+    if (i < 0) return fail('"Confirm Delivery" GUI nahi khula');
+    const payout = payoutOf(bot.getOpenContainer()?.slots?.[i]);
+    if (!(payout > 0)) { await locked(close); return fail(`Confirm pe payout ${Number.isNaN(payout) ? 'nahi dikha' : '₹0'} - confirm NAHI kiya, GUI band (items inventory me wapas aane chahiye)`); }
+    const paid = watchDelivered(bot, 5000);
+    e = await click(i, 'Confirm'); if (e) return e === 'cancelled' ? { cancelled: true } : fail(e);
+    const delivered = await paid;
+    await sleep(300);
+    await locked(close);                                                   // confirm ke baad Deliver GUI phir khulta hai
+    return { ok: true, order, stacks: put, payout, delivered, pos: found };
+  } catch (err) {
+    return fail(err.message);
+  }
+}
+
+// ── Runner: season-wise loop ────────────────────────────────────────────────────────────────────────
+
+/**
+ * deps: getBot(season); canStart(season) (onjoin / macro na chal raha ho); say(season, level 'ok'|'warn'|'error'|'info', title, text);
+ *       getCfg(season) -> {pos?, item}; savePos(season, pos)
+ */
+function createRunner(deps) {
+  const tasks = new Map();
+  const say = (...a) => { try { deps.say(...a); } catch (e) { console.warn(`[Spawner] log fail: ${e.message}`); } };
+
+  async function loop(task) {
+    const { season } = task;
+    const alive = () => tasks.get(season) === task;
+    const title = (x = '') => `🦴 /spawner — ${season}${x}`;
+    while (alive()) {
+      const b = deps.getBot(season);
+      if (!b || !b.connected || !deps.canStart(season)) { task.phase = b?.connected ? 'waiting' : 'offline'; await sleep(1000); continue; }
+      task.phase = 'running';
+      const cfg = deps.getCfg(season);
+      const roundAlive = () => alive() && !!deps.getBot(season)?.connected;
+      const r = await round(b, cfg, {
+        alive: roundAlive,
+        locked: (fn) => b.runExclusive(() => (roundAlive() ? fn() : null)),
+        onFound: (pos) => deps.savePos(season, pos),
+      });
+      if (!alive()) break;
+      if (r.cancelled) { await sleep(1000); continue; }                   // disconnect: rejoin ke baad phir chalega
+      task.rounds++;
+      if (r.ok) {
+        task.fails = 0;
+        if (r.pos) say(season, 'info', title(), `Spawner mila @ **${r.pos.x} ${r.pos.y} ${r.pos.z}** - save kar diya, ab bot ki nazar badle to bhi yahi click hoga.`);
+        if (r.empty) task.last = 'storage khali';
+        else {
+          const d = r.delivered;
+          task.ok++; task.items += d?.count || 0; task.money += d?.moneyValue || 0;
+          task.last = `${d ? `${d.count} → ${d.money}` : `${r.stacks} stack`} · ${r.order.who} @ ${r.order.priceText}`;
+          if (task.ok === 1 || task.ok % 10 === 0 || task.once) {
+            say(season, 'ok', title(), [
+              `✅ Round **${task.rounds}**: ${d ? `**${d.count}** ${cfg.item || 'bone'} diye, mile **${d.money}**` : `**${r.stacks}** stack deliver kiye (chat me rakam nahi dikhi)`}`,
+              `🏷️ Order: **${r.order.who}** · ${r.order.priceText} each · ${Math.round(r.order.left)} aur chahiye`,
+              `📊 Ab tak: **${task.ok}** deliver · **${task.items}** items · ₹${Math.round(task.money).toLocaleString('en-IN')}`,
+            ].join('\n'));
+          }
+        }
+      } else {
+        task.fails++;
+        task.last = `fail (${r.step}): ${r.error}`;
+        try { await b.runExclusive(async () => { if (b.getOpenContainer?.()) await b.closeContainer(); }); } catch { /* connection closing */ }
+        if (task.fails >= T.maxFails()) {
+          say(season, 'error', title(' — band'), `Step **${r.step}**: ${r.error}\nLagatar **${task.fails}** round fail - loop band kiya. Dobara: \`/spawner on\``);
+          tasks.delete(season); deps.onStop?.(season); break;
+        }
+        say(season, 'warn', title(), `Step **${r.step}**: ${r.error} - phir try (${task.fails}/${T.maxFails()})`);
+      }
+      if (task.once) { tasks.delete(season); deps.onStop?.(season); break; }
+      task.phase = 'sleeping';
+      await sleep(r.ok && !r.empty ? T.gap() : Math.max(T.gap(), 15000));
+    }
+  }
+
+  /** @returns {{ok:true}|{ok:false,error}} */
+  function start(season, { once = false } = {}) {
+    if (tasks.has(season)) return { ok: false, error: 'pehle se chal raha hai' };
+    const task = { season, once, rounds: 0, ok: 0, fails: 0, items: 0, money: 0, last: '', phase: 'starting', since: Date.now() };
+    tasks.set(season, task);
+    loop(task).catch((e) => { console.warn(`[Spawner:${season}] ${e.stack || e.message}`); if (tasks.get(season) === task) tasks.delete(season); });
+    return { ok: true };
+  }
+  const stop = (season) => { const t = tasks.get(season) || null; tasks.delete(season); return t; };
+  const status = (season) => tasks.get(season) || null;
+  return { start, stop, status, isRunning: (season) => tasks.has(season) };
+}
+
+module.exports = { norm, loreOf, amount, parseOrder, bestOrder, findSlot, isDanger, payoutOf, round, createRunner, T, RE };

@@ -1,0 +1,193 @@
+'use strict';
+// /spawner: order lore parsing (real BattlePie lore), one full round on a fake server, Discord on/off + loop + log.
+// Run: node test/spawner_flow.js   (no token / network needed)
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { EventEmitter } = require('events');
+
+const DIR = path.join(os.tmpdir(), `bsb-spawner-${process.pid}`);
+process.env.AUTH_DIR = DIR; process.env.DISCORD_TOKEN = 'x';
+Object.assign(process.env, { SPAWNER_GAP_MS: '50', SPAWNER_GUI_MS: '800', SPAWNER_PUT_MS: '0', SPAWNER_SETTLE_MS: '0' });
+fs.mkdirSync(DIR, { recursive: true });
+fs.writeFileSync(path.join(DIR, 'sessions.json'), JSON.stringify({
+  logChannelId: 'LOG', guiLog: { channelId: null, enabled: true, seasons: {} },
+  sessions: { bot1: { channelId: 'C1', server: null, online: false } },
+}));
+
+const real = require('discord.js');
+const handlers = {}; const channels = new Map(); const sent = [];
+const mkChannel = (id) => { channels.set(id, { id, send: async (m) => { sent.push({ id, m }); return {}; } }); };
+class FakeClient {
+  constructor() { this.user = { tag: 't' }; this.application = { id: '1' }; this.guilds = { cache: new Map() }; this.channels = { cache: new Map(), fetch: async (id) => channels.get(id) }; }
+  on(e, f) { (handlers[e] ||= []).push(f); return this; }
+  once(e, f) { return this.on(e, f); }
+  async login() {}
+}
+let commands = [];
+class FakeREST { setToken() { return this; } async put(_r, { body }) { commands = body; } }
+const key = require.resolve('discord.js');
+require.cache[key] = { id: key, filename: key, loaded: true, exports: { ...real, Client: FakeClient, REST: FakeREST } };
+
+const gui = require('../src/gui');
+const sc = require('../src/sc');
+const sp = require('../src/spawner');
+const { Bot } = require('../src/bot');
+const inst = {};
+const origReset = Bot.prototype._resetPlayState;
+Bot.prototype._resetPlayState = function () { inst[this.name] = this; return origReset.call(this); };
+const { startDiscord } = require('../src/discord');
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const until = async (f, ms = 4000) => { const end = Date.now() + ms; while (!f()) { if (Date.now() > end) throw new Error('timeout'); await sleep(20); } };
+let passed = 0; const ok = (n) => { passed++; console.log(`  ✓ ${n}`); };
+const embedsTo = (id) => sent.filter((s) => s.id === id).flatMap((s) => s.m.embeds || []);
+const saved = () => JSON.parse(fs.readFileSync(path.join(DIR, 'sessions.json'), 'utf8')).sessions;
+
+// Items as the server sends them (bone = network id 418 on BattlePie, shown as "paper" by old minecraft-data).
+const item = (nid, name, lore = [], count = 1) => ({ network_id: nid, count, extra: { nbt: { nbt: { value: { display: { value: { Name: { value: name }, Lore: { value: { value: lore } } } } } } } } });
+const order = (who, what, price, del, nid = 418) => item(nid, `§a${who}'s Order`, [`§a${what}`, `§a₹${price} each`, '', `§b${del} §dDelivered`, '₹0/₹1M Paid', '', `Click to deliver ${who} Bone`]);
+const BONE = 418; const BONE_BLOCK = 216;
+
+/** Fake BattlePie: right-click -> spawner GUI -> storage -> collect -> /orders -> deliver -> confirm. Records every click. */
+function fakeServer(b, { orders, storage = 3, payout = '(₹149.76K)', collectSlot = 49 }) {
+  const log = [];
+  let screen = null;
+  const pane = item(-649, ' ');
+  const open = (name, slots) => { screen = name; b.openContainer = { windowId: name, windowType: 'container', slots }; };
+  const blank = (n) => Array.from({ length: n }, () => ({ network_id: 0 }));
+  b.inventory = { slots: blank(36), heldSlot: 0 };
+  b.getOpenContainer = () => b.openContainer;
+  b.closeContainer = async () => { log.push('close'); b.openContainer = null; screen = null; };
+  b.send = (t) => { log.push(t); if (t.startsWith('/orders')) { const s = blank(54); orders.forEach((o, k) => { s[k] = o; }); s[50] = item(-617, 'sᴇᴀʀᴄʜ', ['Click to search']); open('orders', s); } };
+  sc.runAction = async (_bot, cfg) => { log.push(`rclick ${cfg.x ?? 'aim'}`); const s = blank(27); s[11] = item(54, 'SPAWNER STORAGE', ['58K Bone']); s[13] = item(-967, '170 SKELETON SPAWNERS', ['● Click to sell items and collect xp']); s[15] = item(519, 'COLLECT XP'); open('spawner', s); return cfg.x === undefined ? { ok: true, target: { x: 1, y: 2, z: 3 } } : { ok: true }; };
+  gui.clickSlotOnce = async (_bot, slot) => {
+    const it = b.openContainer.slots[slot];
+    log.push(`${screen}:${slot}`);
+    if (screen === 'spawner' && slot === 11) {
+      const s = blank(54); for (let k = 0; k < 45; k++) s[k] = item(BONE, '', [], 64);
+      s[collectSlot] = item(873, 'SPAWNER', ['● Collect your loot from the storage']); if (collectSlot !== 49) s[49] = item(308, 'SELL', ['● Collect your loot and sell it']); s[50] = item(308, 'SELL ALL', ['Click to sell all mob drops!']); s[52] = item(23, 'DROP LOOT', ['Click to drop all items']);
+      open('storage', s);
+    } else if (screen === 'storage' && slot === collectSlot) {
+      for (let k = 0; k < storage; k++) b.inventory.slots[k] = item(BONE, '', [], 64);
+    } else if (screen === 'orders') {
+      b._order = it;
+      const s = blank(54); for (let k = 45; k < 54; k++) s[k] = pane; s[49] = item(537, 'ᴅᴇʟɪᴠᴇʀ', ['Click to deliver the items placed above']);
+      open('deliver', s);
+    } else if (screen === 'deliver' && slot === 49) {
+      const s = blank(27); s[10] = item(-626, 'ᴄᴀɴᴄᴇʟ', ['Click to go back']); s[13] = b._order; s[16] = item(-617, 'ᴄᴏɴғɪʀᴍ', ['Click to deliver items', payout]);
+      b._delivering = b.openContainer.slots.filter((x) => x.network_id === BONE).reduce((n, x) => n + x.count, 0);
+      open('confirm', s);
+    } else if (screen === 'confirm' && slot === 16) {
+      setTimeout(() => b.emit('chat', { type: 'raw', message: `§aYou delivered ${b._delivering} Bone and received ₹149.76K` }), 30);
+      const s = blank(54); s[49] = item(537, 'ᴅᴇʟɪᴠᴇʀ', ['Click to deliver the items placed above']); open('deliver', s);
+    } else throw new Error(`unexpected click ${screen}:${slot}`);
+    return { ok: true, label: gui.itemDisplayName(it) };
+  };
+  gui.putInvSlot = async (_bot, src, dest) => {
+    log.push(`put ${src}->${dest}`);
+    b.openContainer.slots[dest] = b.inventory.slots[src]; b.inventory.slots[src] = { network_id: 0 };
+    return { ok: true, count: b.openContainer.slots[dest].count };
+  };
+  return log;
+}
+
+(async () => {
+  // ── 1. parsing: real lore from BattlePie /orders bone ──
+  assert.strictEqual(sp.amount('1.47K'), 1470);
+  assert.strictEqual(sp.amount('₹9.91M'), 9910000);
+  assert.strictEqual(sp.amount('0.5'), 0.5);
+  assert.ok(Math.abs(sp.amount('9.22Qi') / 9.22e18 - 1) < 1e-9);
+  assert.strictEqual(sp.norm('§aᴅᴇʟɪᴠᴇʀ'), 'deliver');
+  assert.strictEqual(sp.norm('ᴄᴏɴғɪʀᴍ'), 'confirm');
+  const list = [
+    order('ARSHAN04', '1M Bone', '60', '447.88K/1M'),
+    order('NotParsant', '200K Bone', '55', '200K/200K'),                  // full: skip
+    order('Nimish_2011', '10K Bone Block', '250', '595/10K', BONE_BLOCK),  // bone block: skip
+    order('CRYO_008', '20K Bone', '65', '1.47K/20K'),
+    order('GokuXApurv', '10B Bone', '0', '3/10B'),                         // pays nothing: skip
+    item(-617, 'ɴᴇxᴛ', ['Click to go to the next page']),
+  ];
+  const best = sp.bestOrder(list, 'bone');
+  assert.deepStrictEqual([best.slot, best.who, best.price, best.left, best.nid], [3, "CRYO_008's Order", 65, 18530, BONE]);
+  assert.strictEqual(sp.bestOrder(list, 'bone block').who, "Nimish_2011's Order");
+  assert.strictEqual(sp.bestOrder(list.slice(1, 3), 'bone'), null);
+  ok('lore parsing: K/M/Qi amounts, small caps, highest ₹/each order that still needs items, "Bone Block" and full / ₹0 orders skipped');
+
+  // ── 2. one round on a fake server ──
+  const b = new EventEmitter();
+  b.connected = true; b.runExclusive = (fn) => fn();
+  const log = fakeServer(b, { orders: list });
+  let found = null;
+  const r = await sp.round(b, { item: 'bone' }, { onFound: (p) => { found = p; } });
+  assert.ok(r.ok, JSON.stringify(r));
+  assert.deepStrictEqual(found, { x: 1, y: 2, z: 3 }, 'aim-click target saved');
+  assert.strictEqual(r.order.who, "CRYO_008's Order");
+  assert.deepStrictEqual(r.delivered, { count: 192, money: '₹149.76K', moneyValue: 149760 });
+  assert.deepStrictEqual(log, ['rclick aim', 'spawner:11', 'storage:49', 'close', '/orders bone', 'orders:3', 'put 0->0', 'put 1->1', 'put 2->2', 'deliver:49', 'confirm:16', 'close']);
+  assert.ok(!log.some((l) => /storage:5[02]|spawner:13/.test(l)), 'never Sell All / Drop Loot / sell spawner');
+  assert.strictEqual(b.openContainer, null, 'GUI closed at the end');
+  ok('round: spawner → Storage → Collect → close → /orders bone → best order → put loot → Deliver → Confirm → close; chat amount read');
+
+  const log2 = fakeServer(b, { orders: list, storage: 0 });
+  const r2 = await sp.round(b, { item: 'bone', pos: { x: 5, y: 6, z: 7 } });
+  assert.ok(r2.ok && r2.empty, JSON.stringify(r2));
+  assert.deepStrictEqual(log2, ['rclick 5', 'spawner:11', 'storage:49', 'close', '/orders bone', 'close']);
+  const log3 = fakeServer(b, { orders: [list[1], list[4]] });
+  const r3 = await sp.round(b, { item: 'bone', pos: { x: 5, y: 6, z: 7 } });
+  assert.ok(!r3.ok && r3.step === 'orders' && /koi order nahi/.test(r3.error), JSON.stringify(r3));
+  assert.strictEqual(log3.at(-1), 'close');
+  ok('saved x y z used; empty storage = nothing delivered; no paying order = clear error, GUI closed');
+
+  // ── fail-safes ──
+  assert.strictEqual(sp.bestOrder([order('cheap', '1M Bone', '0.5', '0/1M')], 'bone'), null, 'below SPAWNER_MIN_PRICE (1)');
+  assert.ok(sp.isDanger(item(308, 'SELL ALL', ['Click to sell all mob drops!'])) && sp.isDanger(item(23, 'DROP LOOT')) && sp.isDanger(item(-967, '170 SKELETON SPAWNERS', ['● Click to sell items and collect xp'])));
+  assert.ok(!sp.isDanger(order('xXdropXx', '1M Bone', '60', '0/1M')), "a player's name never blocks their order");
+  assert.strictEqual(sp.payoutOf(item(-617, 'ᴄᴏɴғɪʀᴍ', ['Click to deliver items', '(₹149.76K)'])), 149760);
+  let lg = fakeServer(b, { orders: [order('tiny', '100 Bone', '70', '0/100')] });
+  const r4 = await sp.round(b, { item: 'bone', pos: { x: 5, y: 6, z: 7 } });
+  assert.ok(r4.ok && r4.stacks === 2, JSON.stringify(r4));                 // 100 needed -> 2 stacks, third stays for the next order
+  assert.ok(lg.includes('put 1->1') && !lg.includes('put 2->2'), lg.join(','));
+  lg = fakeServer(b, { orders: list, payout: '(₹0)' });
+  const r5 = await sp.round(b, { item: 'bone', pos: { x: 5, y: 6, z: 7 } });
+  assert.ok(!r5.ok && r5.step === 'confirm' && /NAHI/.test(r5.error), JSON.stringify(r5));
+  assert.ok(!lg.includes('confirm:16') && lg.at(-1) === 'close', lg.join(','));
+  lg = fakeServer(b, { orders: list, collectSlot: 51 });                   // decoy SELL button (slot 49) also says "collect your loot", comes first
+  const r6 = await sp.round(b, { item: 'bone', pos: { x: 5, y: 6, z: 7 } });
+  assert.ok(!lg.includes('storage:49') && lg.includes('storage:51') && r6.ok, `never clicked the sell button: ${lg.join(',')} ${JSON.stringify(r6)}`);
+  ok('fail-safes: min price, Sell/Drop/XP buttons never clicked (player names exempt), never more than the order needs, ₹0 payout = no confirm');
+
+  // ── 3. Discord: /spawner on runs the loop, logs, saves; off stops ──
+  mkChannel('C1'); mkChannel('LOG');
+  await startDiscord();
+  for (const f of handlers.clientReady) await f();
+  assert.ok(commands.some((c) => c.name === 'spawner'), '/spawner registered');
+  const bot = inst.bot1;
+  bot.connected = true;
+  bot.runExclusive = (fn) => fn();
+  fakeServer(bot, { orders: list });
+  let last = null;
+  const cmd = async (opts = {}) => {
+    const get = require('./strictopts')(opts);
+    const i = { isAutocomplete: () => false, isChatInputCommand: () => true, commandName: 'spawner', channelId: 'C1', channel: { id: 'C1' }, member: null,
+      options: { getString: get, getInteger: get }, reply: async (x) => { last = x; } };
+    for (const f of handlers.interactionCreate) await f(i);
+    return last;
+  };
+  let res = await cmd({ x: 1, y: 2 });
+  assert.ok(/teeno/.test(JSON.stringify(res)), `x y without z refused: ${JSON.stringify(res)}`);
+  res = await cmd({ x: -1740, y: 181, z: -6463 });
+  assert.ok(/\/spawner ON/.test(res.embeds[0].title) && /-1740 181 -6463/.test(res.embeds[0].description), JSON.stringify(res));
+  assert.deepStrictEqual(saved().bot1.spawner, { item: 'bone', pos: { x: -1740, y: 181, z: -6463 }, on: true });
+  await until(() => embedsTo('LOG').some((e) => /spawner — bot1/.test(e.title)), 8000);   // first round (~2s of GUI pauses) + outbox flush
+  const first = embedsTo('LOG').find((e) => /spawner — bot1/.test(e.title));
+  assert.ok(first && /192/.test(first.description) && /CRYO_008/.test(first.description), JSON.stringify(embedsTo('LOG')));
+  res = await cmd();                                                        // toggle -> off
+  assert.ok(/OFF/.test(res.embeds[0].title) && /deliver/.test(res.embeds[0].description), JSON.stringify(res));
+  assert.strictEqual(saved().bot1.spawner.on, false);
+  ok('/spawner: x y z saved, loop delivers, first round in the log channel, /spawner again = off with totals');
+
+  console.log(`\nspawner_flow: ${passed} passed`);
+  process.exit(0);
+})().catch((e) => { console.error('FAILED', e); process.exit(1); });
