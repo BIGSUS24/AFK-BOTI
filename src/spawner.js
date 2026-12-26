@@ -22,7 +22,9 @@ const T = {
   gui: () => num('SPAWNER_GUI_MS', 8000),           // GUI khulne / badalne ka max wait
   put: () => num('SPAWNER_PUT_MS', 250),            // har stack GUI me daalne ke beech
   settle: () => num('SPAWNER_SETTLE_MS', 1000),     // loot inventory me aane ka time
-  maxFails: () => num('SPAWNER_MAX_FAILS', 5),      // lagatar itne round fail = band
+  openWait: () => num('SPAWNER_OPEN_WAIT_MS', 90000),   // spawner ka GUI itni der tak na khule to sab band karke shuru se
+  reclick: () => num('SPAWNER_RECLICK_MS', 15000),      // us dauran har itne ms par spawner pe dobara right-click
+  backoffMax: () => num('SPAWNER_BACKOFF_MAX_MS', 60000), // fail ke baad restart se pehle max itna ruko (1 fail = gap, 2 = 2x gap ...)
   minPrice: () => num('SPAWNER_MIN_PRICE', 1),      // isse sasta order kabhi nahi (₹0.01 waale orders me loot na lute)
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -147,9 +149,20 @@ async function round(bot, cfg, hooks = {}) {
     if (found) hooks.onFound?.(found);
 
     step = 'storage';
-    let i = await waitSlot(bot, (oc) => findSlot(oc, RE.storage), alive);
+    // Server lag / click drop: GUI na khule to har T.reclick() par dobara right-click, max T.openWait(). Phir bhi nahi = fail -> loop sab GUI band karke shuru se.
+    const again = pos || found ? { action: 'click', ...(pos || found) } : { action: 'click' };
+    const until = Date.now() + T.openWait();
+    let clicks = 1;
+    let i = -1;
+    for (;;) {
+      i = await waitSlot(bot, (oc) => findSlot(oc, RE.storage), alive, Math.max(0, Math.min(T.reclick(), until - Date.now())));
+      if (i >= 0 || gone() || Date.now() >= until) break;
+      const re = await locked(async () => { await close(); return sc.runAction(bot, again); });
+      if (!re) return { cancelled: true };
+      clicks++;
+    }
     if (gone()) return { cancelled: true };
-    if (i < 0) return fail('spawner ka GUI nahi khula (bot spawner ko dekh/ pahunch nahi pa raha?)');
+    if (i < 0) return fail(`spawner ka GUI ${Math.round(T.openWait() / 1000)}s me nahi khula (${clicks} right-click) - bot spawner ko dekh / pahunch nahi pa raha?`);
     let e = await click(i, 'Spawner Storage'); if (e) return e === 'cancelled' ? { cancelled: true } : fail(e);
 
     step = 'collect';
@@ -222,6 +235,8 @@ function createRunner(deps) {
   const tasks = new Map();
   const say = (...a) => { try { deps.say(...a); } catch (e) { console.warn(`[Spawner] log fail: ${e.message}`); } };
 
+  const backoff = (fails) => Math.min(T.backoffMax(), T.gap() * Math.max(1, fails));
+
   async function loop(task) {
     const { season } = task;
     const alive = () => tasks.get(season) === task;
@@ -241,6 +256,7 @@ function createRunner(deps) {
       if (r.cancelled) { await sleep(1000); continue; }                   // disconnect: rejoin ke baad phir chalega
       task.rounds++;
       if (r.ok) {
+        if (task.fails) say(season, 'ok', title(' — wapas chalu'), `**${task.fails}** fail ke baad round phir se kaam kar gaya.`);
         task.fails = 0;
         if (r.pos) say(season, 'info', title(), `Spawner mila @ **${r.pos.x} ${r.pos.y} ${r.pos.z}** - save kar diya, ab bot ki nazar badle to bhi yahi click hoga.`);
         if (r.empty) task.last = 'storage khali';
@@ -257,27 +273,31 @@ function createRunner(deps) {
           }
         }
       } else {
-        task.fails++;
+        task.fails++; task.totalFails++;
         task.last = `fail (${r.step}): ${r.error}`;
-        try { await b.runExclusive(async () => { if (b.getOpenContainer?.()) await b.closeContainer(); }); } catch { /* connection closing */ }
-        if (task.fails >= T.maxFails()) {
-          say(season, 'error', title(' — band'), `Step **${r.step}**: ${r.error}\nLagatar **${task.fails}** round fail - loop band kiya. Dobara: \`/spawner on\``);
-          tasks.delete(season); deps.onStop?.(season); break;
+        // Kabhi band nahi hota: sab GUI band (mara ho to respawn), phir round shuru se. Log: streak ka pehla fail + har 10th.
+        try { await b.runExclusive(async () => { if (b.connected) await b.refresh(); }); } catch { /* connection closing */ }
+        const wait = backoff(task.fails);
+        if (task.fails === 1 || task.fails % 10 === 0) {
+          say(season, 'warn', title(' — restart'), `Step **${r.step}**: ${r.error}\n🔁 Sab GUI band kiye - **${Math.round(wait / 1000)}s** baad shuru se (lagatar fail: **${task.fails}**). Loop band nahi hoga - rokna ho to \`/spawner off\``);
         }
-        say(season, 'warn', title(), `Step **${r.step}**: ${r.error} - phir try (${task.fails}/${T.maxFails()})`);
       }
       if (task.once) { tasks.delete(season); deps.onStop?.(season); break; }
       task.phase = 'sleeping';
-      await sleep(r.ok && !r.empty ? T.gap() : Math.max(T.gap(), 15000));
+      await sleep(r.ok ? (r.empty ? Math.max(T.gap(), 15000) : T.gap()) : backoff(task.fails));
     }
   }
 
   /** @returns {{ok:true}|{ok:false,error}} */
   function start(season, { once = false } = {}) {
     if (tasks.has(season)) return { ok: false, error: 'pehle se chal raha hai' };
-    const task = { season, once, rounds: 0, ok: 0, fails: 0, items: 0, money: 0, last: '', phase: 'starting', since: Date.now() };
+    const task = { season, once, rounds: 0, ok: 0, fails: 0, totalFails: 0, items: 0, money: 0, last: '', phase: 'starting', since: Date.now() };
     tasks.set(season, task);
-    loop(task).catch((e) => { console.warn(`[Spawner:${season}] ${e.stack || e.message}`); if (tasks.get(season) === task) tasks.delete(season); });
+    const run = () => loop(task).catch((e) => {                              // andar ki galti bhi loop nahi maarti: 10s baad phir
+      console.warn(`[Spawner:${season}] ${e.stack || e.message}`);
+      if (tasks.get(season) === task) setTimeout(() => { if (tasks.get(season) === task) run(); }, 10000);
+    });
+    run();
     return { ok: true };
   }
   const stop = (season) => { const t = tasks.get(season) || null; tasks.delete(season); return t; };
