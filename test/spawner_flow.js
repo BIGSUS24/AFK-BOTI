@@ -178,7 +178,13 @@ function fakeServer(b, { orders, storage = 3, payout = '(₹149.76K)', collectSl
   ok('saved x y z used; empty storage = nothing delivered; no paying order = clear error, GUI closed');
 
   // ── fail-safes ──
-  assert.strictEqual(sp.bestOrder([order('cheap', '1M Bone', '0.5', '0/1M')], 'bone'), null, 'below SPAWNER_MIN_PRICE (1)');
+  assert.strictEqual(sp.bestOrder([order('cheap', '1M Bone', '10', '0/1M')], 'bone'), null, 'below SPAWNER_MIN_PRICE (default 40)');
+  let lgMin = fakeServer(b, { orders: [order('cheap', '1M Bone', '10', '0/1M'), order('meh', '1M Bone', '32', '0/1M')] });
+  const rMin = await sp.round(b, { item: 'bone', pos: { x: 5, y: 6, z: 7 } });
+  assert.ok(rMin.ok && rMin.waiting && rMin.top.who === "meh's Order" && rMin.minPrice === 40 && !lgMin.some((l) => l.startsWith('orders:')) && !b.openContainer, `all orders < ₹40 = no sale, GUI closed, wait: ${JSON.stringify(rMin)} ${lgMin.join(',')}`);
+  fakeServer(b, { orders: [order('meh', '1M Bone', '32', '0/1M')] });
+  const rMin2 = await sp.round(b, { item: 'bone', pos: { x: 5, y: 6, z: 7 }, min: 30 });
+  assert.ok(rMin2.ok && !rMin2.waiting && rMin2.order.who === "meh's Order", '/spawner min:30 overrides the default');
   assert.ok(sp.isDanger(item(308, 'SELL ALL', ['Click to sell all mob drops!'])) && sp.isDanger(item(23, 'DROP LOOT')) && sp.isDanger(item(-967, '170 SKELETON SPAWNERS', ['● Click to sell items and collect xp'])));
   assert.ok(!sp.isDanger(order('xXdropXx', '1M Bone', '60', '0/1M')), "a player's name never blocks their order");
   assert.strictEqual(sp.payoutOf(item(-617, 'ᴄᴏɴғɪʀᴍ', ['Click to deliver items', '(₹149.76K)'])), 149760);

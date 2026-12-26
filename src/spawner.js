@@ -25,7 +25,7 @@ const T = {
   openWait: () => num('SPAWNER_OPEN_WAIT_MS', 90000),   // spawner ka GUI itni der tak na khule to sab band karke shuru se
   reclick: () => num('SPAWNER_RECLICK_MS', 15000),      // us dauran har itne ms par spawner pe dobara right-click
   backoffMax: () => num('SPAWNER_BACKOFF_MAX_MS', 60000), // fail ke baad restart se pehle max itna ruko (1 fail = gap, 2 = 2x gap ...)
-  minPrice: () => num('SPAWNER_MIN_PRICE', 1),
+  minPrice: () => num('SPAWNER_MIN_PRICE', 40),
   closeWait: () => num('SPAWNER_CLOSE_WAIT_MS', 700),
   syncWait: () => num('SPAWNER_SYNC_WAIT_MS', 3000),     // Deliver se pehle: cursor khali + inventory se loot gaya - itni der tak ruko
   retryGap: () => num('SPAWNER_RETRY_MS', 1000),         // Deliver / Confirm "error" par dobara click se pehle   // GUI band karne ke baad server ka naya GUI (Confirm/Deliver loop) pakadne ka wait      // isse sasta order kabhi nahi (₹0.01 waale orders me loot na lute)
@@ -269,7 +269,10 @@ async function round(bot, cfg, hooks = {}) {
     i = await waitSlot(bot, (oc) => (bestOrder(oc.slots, item) || (oc.slots || []).some((s, k) => parseOrder(s, k)) ? 0 : -1), alive);
     if (gone()) return { cancelled: true };
     if (i < 0) return fail(`\`/orders ${item}\` ka GUI nahi khula`);
-    const order = bestOrder(bot.getOpenContainer()?.slots, item);
+    const minPrice = Number(cfg.min) > 0 ? Number(cfg.min) : T.minPrice();   // /spawner min:40 ya SPAWNER_MIN_PRICE
+    const order = bestOrder(bot.getOpenContainer()?.slots, item, minPrice);
+    const top = order ? null : bestOrder(bot.getOpenContainer()?.slots, item, 0);
+    if (top) { await locked(close); return { ok: true, waiting: true, top, minPrice, pos: found }; }   // sab order min se sasta: becho mat, loot inventory/storage me rakho
     if (!order) { await locked(close); return fail(`**${item}** ka koi order nahi jisme abhi maal chahiye (price > 0)`); }
     const loot = () => (bot.inventory?.slots || []).slice(0, 36).map((s, k) => (!gui.isEmptySlot(s) && Number(s.network_id) === order.nid ? k : -1)).filter((k) => k >= 0);
     if (!loot().length) { await locked(close); return { ok: true, empty: true, order, pos: found }; }
@@ -353,9 +356,14 @@ function createRunner(deps) {
         if (task.fails) say(season, 'ok', title(' — wapas chalu'), `**${task.fails}** fail ke baad round phir se kaam kar gaya.`);
         task.fails = 0;
         if (r.pos) say(season, 'info', title(), `Spawner mila @ **${r.pos.x} ${r.pos.y} ${r.pos.z}** - save kar diya, ab bot ki nazar badle to bhi yahi click hoga.`);
-        if (r.empty) task.last = 'storage khali';
+        if (r.waiting) {
+          task.last = `sabse accha order ${r.top.priceText} < min ₹${r.minPrice} - nahi becha, ruk raha`;
+          if (!task.waiting) say(season, 'info', title(' — ruka'), `Sabse mehenga order **${r.top.who}** · ${r.top.priceText} each - min **₹${r.minPrice}** se kam. Nahi bechunga; har ${Math.round(T.backoffMax() / 1000)}s check karunga.`);
+          task.waiting = true;
+        } else if (r.empty) task.last = 'storage khali';
         else {
           const d = r.delivered;
+          task.waiting = false;
           task.ok++; task.items += d?.count || 0; task.money += d?.moneyValue || 0;
           task.last = `${d ? `${d.count} → ${d.money}` : `${r.stacks} stack`} · ${r.order.who} @ ${r.order.priceText}`;
           if (task.ok === 1 || task.ok % 10 === 0 || task.once) {
@@ -378,7 +386,7 @@ function createRunner(deps) {
       }
       if (task.once) { tasks.delete(season); deps.onStop?.(season); break; }
       task.phase = 'sleeping';
-      await sleep(r.ok ? (r.empty ? Math.max(T.gap(), 15000) : T.gap()) : backoff(task.fails));
+      await sleep(r.ok ? (r.waiting ? T.backoffMax() : r.empty ? Math.max(T.gap(), 15000) : T.gap()) : backoff(task.fails));
     }
   }
 
