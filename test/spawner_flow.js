@@ -9,7 +9,7 @@ const { EventEmitter } = require('events');
 
 const DIR = path.join(os.tmpdir(), `bsb-spawner-${process.pid}`);
 process.env.AUTH_DIR = DIR; process.env.DISCORD_TOKEN = 'x';
-Object.assign(process.env, { SPAWNER_GAP_MS: '50', SPAWNER_GUI_MS: '800', SPAWNER_PUT_MS: '0', SPAWNER_SETTLE_MS: '0', SPAWNER_OPEN_WAIT_MS: '1000', SPAWNER_RECLICK_MS: '200', SPAWNER_CLOSE_WAIT_MS: '20' });
+Object.assign(process.env, { SPAWNER_GAP_MS: '50', SPAWNER_GUI_MS: '800', SPAWNER_PUT_MS: '0', SPAWNER_SETTLE_MS: '0', SPAWNER_OPEN_WAIT_MS: '1000', SPAWNER_RECLICK_MS: '200', SPAWNER_CLOSE_WAIT_MS: '20', SPAWNER_RETRY_MS: '50' });
 fs.mkdirSync(DIR, { recursive: true });
 fs.writeFileSync(path.join(DIR, 'sessions.json'), JSON.stringify({
   logChannelId: 'LOG', guiLog: { channelId: null, enabled: true, seasons: {} },
@@ -56,7 +56,7 @@ const BONE = 418; const BONE_BLOCK = 216;
  * Confirm reopens Deliver with them (forever) - the bot used to get stuck there. `realLeft` = what the order really still
  * takes (the lore is rounded, e.g. "1.47K"), so more can go in than it accepts.
  */
-function fakeServer(b, { orders, storage = 3, payout = '(₹149.76K)', collectSlot = 49, lag = { ignore: 0 }, realLeft = Infinity }) {
+function fakeServer(b, { orders, storage = 3, payout = '(₹149.76K)', collectSlot = 49, lag = { ignore: 0 }, realLeft = Infinity, cursorLag = 0, rejectDeliver = 0 }) {
   const log = [];
   let screen = null;
   const pane = item(-649, ' ');
@@ -68,6 +68,8 @@ function fakeServer(b, { orders, storage = 3, payout = '(₹149.76K)', collectSl
   const confirmScreen = () => { const s = blank(27); s[10] = item(-626, 'ᴄᴀɴᴄᴇʟ', ['Click to go back']); s[13] = b._order; s[16] = item(-617, 'ᴄᴏɴғɪʀᴍ', ['Click to deliver items', payout]); open('confirm', s); };
   const placed = () => b.openContainer.slots.slice(0, 45).filter((x) => x.network_id === BONE);
   b._held = [];
+  let cursorCount = 0; let rejects = rejectDeliver;
+  b.client = new EventEmitter();                                            // inventory_slot packets: ui slot 0 = cursor
   b.closeContainer = async () => {
     log.push('close');
     const was = screen; const items = was === 'deliver' ? placed() : [];
@@ -100,6 +102,7 @@ function fakeServer(b, { orders, storage = 3, payout = '(₹149.76K)', collectSl
       b._order = it;
       deliverScreen();
     } else if (screen === 'deliver' && slot === 49) {
+      if (cursorCount > 0 || rejects-- > 0) { log.push('deliver rejected'); return { ok: false, acked: true, status: 'error' }; }   // real server: stack still on the cursor
       b._held = placed();
       b._delivering = b._held.reduce((n, x) => n + x.count, 0);
       confirmScreen();
@@ -118,6 +121,10 @@ function fakeServer(b, { orders, storage = 3, payout = '(₹149.76K)', collectSl
     const st = b.inventory.slots[src]; const n = max > 0 ? Math.min(st.count, max) : st.count;
     b.openContainer.slots[dest] = item(BONE, '', [], n);
     b.inventory.slots[src] = n < st.count ? item(BONE, '', [], st.count - n) : { network_id: 0 };
+    if (cursorLag) {                                                        // Geyser: stack sits on the cursor first, "cursor empty" comes later
+      cursorCount = n; b.client.emit('inventory_slot', { window_id: 'ui', slot: 0, item: item(BONE, '', [], n) });
+      setTimeout(() => { cursorCount = 0; b.client.emit('inventory_slot', { window_id: 'ui', slot: 0, item: { network_id: 0 } }); }, cursorLag);
+    }
     return { ok: true, count: n };
   };
   return log;
@@ -205,6 +212,19 @@ function fakeServer(b, { orders, storage = 3, payout = '(₹149.76K)', collectSl
   b.openContainer = { windowId: 'stuck', slots: s9 };
   assert.ok(await sp.closeAll(b) && !b.openContainer && bones() === 24, `closeAll gets out of the loop: ${lg.join(',')}`);
   ok('stuck Deliver screen: leftover loot taken back to the inventory, then every GUI really closes (live bug on BattlePie)');
+
+  // ── cursor lag (live: every 2nd round "Deliver click fail: error") ──
+  lg = fakeServer(b, { orders: list, cursorLag: 600 });
+  const r10 = await sp.round(b, { item: 'bone', pos: { x: 5, y: 6, z: 7 } });
+  assert.ok(r10.ok && !lg.includes('deliver rejected'), `waited for the cursor to empty before Deliver: ${JSON.stringify(r10)} ${lg.join(',')}`);
+  lg = fakeServer(b, { orders: list, rejectDeliver: 2 });
+  const r11 = await sp.round(b, { item: 'bone', pos: { x: 5, y: 6, z: 7 } });
+  assert.ok(r11.ok && lg.filter((l) => l === 'deliver rejected').length === 2, `retried Deliver after "error": ${JSON.stringify(r11)} ${lg.join(',')}`);
+  lg = fakeServer(b, { orders: list, rejectDeliver: 9 });
+  const r12 = await sp.round(b, { item: 'bone', pos: { x: 5, y: 6, z: 7 } });
+  assert.ok(!r12.ok && r12.step === 'deliver' && lg.filter((l) => l === 'deliver rejected').length === 3, `3 tries then fail: ${JSON.stringify(r12)}`);
+  assert.ok(await sp.closeAll(b) && !b.openContainer && b.inventory.slots.filter((x) => x.network_id === BONE).length === 3, 'the runner\'s closeAll takes the loot back and closes');
+  ok('Deliver waits until the server says the cursor is empty; "error" = wait + retry (max 3), then restart');
 
   // ── never gives up: GUI slow -> re-click; never opens -> fail, close all, restart; runner never stops ──
   lg = fakeServer(b, { orders: list, lag: { ignore: 2 } });
