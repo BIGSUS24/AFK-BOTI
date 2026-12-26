@@ -177,9 +177,9 @@ function fakeServer(b, { orders, storage = 3, payout = '(₹149.76K)', collectSl
   };
   let res = await cmd({ x: 1, y: 2 });
   assert.ok(/teeno/.test(JSON.stringify(res)), `x y without z refused: ${JSON.stringify(res)}`);
-  res = await cmd({ x: 100, y: 64, z: 200 });
-  assert.ok(/\/spawner ON/.test(res.embeds[0].title) && /100 64 200/.test(res.embeds[0].description), JSON.stringify(res));
-  assert.deepStrictEqual(saved().bot1.spawner, { item: 'bone', pos: { x: 100, y: 64, z: 200 }, on: true });
+  res = await cmd({ x: -1740, y: 181, z: -6463 });
+  assert.ok(/\/spawner ON/.test(res.embeds[0].title) && /-1740 181 -6463/.test(res.embeds[0].description), JSON.stringify(res));
+  assert.deepStrictEqual(saved().bot1.spawner, { item: 'bone', pos: { x: -1740, y: 181, z: -6463 }, on: true });
   await until(() => embedsTo('LOG').some((e) => /spawner — bot1/.test(e.title)), 8000);   // first round (~2s of GUI pauses) + outbox flush
   const first = embedsTo('LOG').find((e) => /spawner — bot1/.test(e.title));
   assert.ok(first && /192/.test(first.description) && /CRYO_008/.test(first.description), JSON.stringify(embedsTo('LOG')));
