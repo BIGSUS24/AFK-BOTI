@@ -9,7 +9,7 @@ const { EventEmitter } = require('events');
 
 const DIR = path.join(os.tmpdir(), `bsb-spawner-${process.pid}`);
 process.env.AUTH_DIR = DIR; process.env.DISCORD_TOKEN = 'x';
-Object.assign(process.env, { SPAWNER_GAP_MS: '50', SPAWNER_GUI_MS: '800', SPAWNER_PUT_MS: '0', SPAWNER_SETTLE_MS: '0', SPAWNER_OPEN_WAIT_MS: '1000', SPAWNER_RECLICK_MS: '200' });
+Object.assign(process.env, { SPAWNER_GAP_MS: '50', SPAWNER_GUI_MS: '800', SPAWNER_PUT_MS: '0', SPAWNER_SETTLE_MS: '0', SPAWNER_OPEN_WAIT_MS: '1000', SPAWNER_RECLICK_MS: '200', SPAWNER_CLOSE_WAIT_MS: '20' });
 fs.mkdirSync(DIR, { recursive: true });
 fs.writeFileSync(path.join(DIR, 'sessions.json'), JSON.stringify({
   logChannelId: 'LOG', guiLog: { channelId: null, enabled: true, seasons: {} },
@@ -51,7 +51,12 @@ const order = (who, what, price, del, nid = 418) => item(nid, `§a${who}'s Order
 const BONE = 418; const BONE_BLOCK = 216;
 
 /** Fake BattlePie: right-click -> spawner GUI -> storage -> collect -> /orders -> deliver -> confirm. Records every click. */
-function fakeServer(b, { orders, storage = 3, payout = '(₹149.76K)', collectSlot = 49, lag = { ignore: 0 } }) {
+/**
+ * Real BattlePie behaviour copied here: closing a Deliver screen that still holds items opens Confirm for them, closing
+ * Confirm reopens Deliver with them (forever) - the bot used to get stuck there. `realLeft` = what the order really still
+ * takes (the lore is rounded, e.g. "1.47K"), so more can go in than it accepts.
+ */
+function fakeServer(b, { orders, storage = 3, payout = '(₹149.76K)', collectSlot = 49, lag = { ignore: 0 }, realLeft = Infinity }) {
   const log = [];
   let screen = null;
   const pane = item(-649, ' ');
@@ -59,9 +64,29 @@ function fakeServer(b, { orders, storage = 3, payout = '(₹149.76K)', collectSl
   const blank = (n) => Array.from({ length: n }, () => ({ network_id: 0 }));
   b.inventory = { slots: blank(36), heldSlot: 0 };
   b.getOpenContainer = () => b.openContainer;
-  b.closeContainer = async () => { log.push('close'); b.openContainer = null; screen = null; };
+  const deliverScreen = (items = []) => { const s = blank(54); items.forEach((x, k) => { s[k] = x; }); for (let k = 45; k < 54; k++) s[k] = pane; s[49] = item(537, 'ᴅᴇʟɪᴠᴇʀ', ['Click to deliver the items placed above']); open('deliver', s); };
+  const confirmScreen = () => { const s = blank(27); s[10] = item(-626, 'ᴄᴀɴᴄᴇʟ', ['Click to go back']); s[13] = b._order; s[16] = item(-617, 'ᴄᴏɴғɪʀᴍ', ['Click to deliver items', payout]); open('confirm', s); };
+  const placed = () => b.openContainer.slots.slice(0, 45).filter((x) => x.network_id === BONE);
+  b._held = [];
+  b.closeContainer = async () => {
+    log.push('close');
+    const was = screen; const items = was === 'deliver' ? placed() : [];
+    b.openContainer = null; screen = null;
+    if (was === 'deliver' && items.length) { b._held = items; confirmScreen(); log.push('server reopened confirm'); }
+    else if (was === 'confirm' && b._held.length) { deliverScreen(b._held); log.push('server reopened deliver'); }
+  };
+  let req = 0;
+  b.sendItemStackRequest = async ([a]) => {                                 // take back: Deliver slot -> inventory
+    const id = ++req;
+    const it = b.openContainer.slots[a.source.slot];
+    b.inventory.slots[a.destination.slot] = it; b.openContainer.slots[a.source.slot] = { network_id: 0 };
+    b._held = b._held.filter((x) => x !== it);
+    log.push(`take ${a.source.slot}->${a.destination.slot}`);
+    setTimeout(() => b.emit('itemStackResponse', { responses: [{ request_id: id, status: 'ok' }] }), 5);
+    return id;
+  };
   b.send = (t) => { log.push(t); if (t.startsWith('/orders')) { const s = blank(54); orders.forEach((o, k) => { s[k] = o; }); s[50] = item(-617, 'sᴇᴀʀᴄʜ', ['Click to search']); open('orders', s); } };
-  sc.runAction = async (_bot, cfg) => { log.push(`rclick ${cfg.x ?? 'aim'}`); if (lag.ignore > 0) { lag.ignore--; return { ok: true }; } const s = blank(27); s[11] = item(54, 'SPAWNER STORAGE', ['58K Bone']); s[13] = item(-967, '170 SKELETON SPAWNERS', ['● Click to sell items and collect xp']); s[15] = item(519, 'COLLECT XP'); open('spawner', s); return cfg.x === undefined ? { ok: true, target: { x: 1, y: 2, z: 3 } } : { ok: true }; };
+  sc.runAction = async (_bot, cfg) => { log.push(`rclick ${cfg.x ?? 'aim'}`); if (lag.ignore > 0) { lag.ignore--; const j = blank(27); j[4] = item(1, 'Some other menu'); open('junk', j); return { ok: true }; } const s = blank(27); s[11] = item(54, 'SPAWNER STORAGE', ['58K Bone']); s[13] = item(-967, '170 SKELETON SPAWNERS', ['● Click to sell items and collect xp']); s[15] = item(519, 'COLLECT XP'); open('spawner', s); return cfg.x === undefined ? { ok: true, target: { x: 1, y: 2, z: 3 } } : { ok: true }; };
   gui.clickSlotOnce = async (_bot, slot) => {
     const it = b.openContainer.slots[slot];
     log.push(`${screen}:${slot}`);
@@ -73,22 +98,27 @@ function fakeServer(b, { orders, storage = 3, payout = '(₹149.76K)', collectSl
       for (let k = 0; k < storage; k++) b.inventory.slots[k] = item(BONE, '', [], 64);
     } else if (screen === 'orders') {
       b._order = it;
-      const s = blank(54); for (let k = 45; k < 54; k++) s[k] = pane; s[49] = item(537, 'ᴅᴇʟɪᴠᴇʀ', ['Click to deliver the items placed above']);
-      open('deliver', s);
+      deliverScreen();
     } else if (screen === 'deliver' && slot === 49) {
-      const s = blank(27); s[10] = item(-626, 'ᴄᴀɴᴄᴇʟ', ['Click to go back']); s[13] = b._order; s[16] = item(-617, 'ᴄᴏɴғɪʀᴍ', ['Click to deliver items', payout]);
-      b._delivering = b.openContainer.slots.filter((x) => x.network_id === BONE).reduce((n, x) => n + x.count, 0);
-      open('confirm', s);
+      b._held = placed();
+      b._delivering = b._held.reduce((n, x) => n + x.count, 0);
+      confirmScreen();
     } else if (screen === 'confirm' && slot === 16) {
-      setTimeout(() => b.emit('chat', { type: 'raw', message: `§aYou delivered ${b._delivering} Bone and received ₹149.76K` }), 30);
-      const s = blank(54); s[49] = item(537, 'ᴅᴇʟɪᴠᴇʀ', ['Click to deliver the items placed above']); open('deliver', s);
+      const took = Math.min(b._delivering, realLeft);
+      let extra = b._delivering - took;
+      b._held = extra > 0 ? [item(BONE, '', [], extra)] : [];             // what the order didn't take stays in the screen
+      extra = 0;
+      setTimeout(() => b.emit('chat', { type: 'raw', message: `§aYou delivered ${took} Bone and received ₹149.76K` }), 30);
+      deliverScreen(b._held);
     } else throw new Error(`unexpected click ${screen}:${slot}`);
     return { ok: true, label: gui.itemDisplayName(it) };
   };
-  gui.putInvSlot = async (_bot, src, dest) => {
+  gui.putInvSlot = async (_bot, src, dest, max) => {
     log.push(`put ${src}->${dest}`);
-    b.openContainer.slots[dest] = b.inventory.slots[src]; b.inventory.slots[src] = { network_id: 0 };
-    return { ok: true, count: b.openContainer.slots[dest].count };
+    const st = b.inventory.slots[src]; const n = max > 0 ? Math.min(st.count, max) : st.count;
+    b.openContainer.slots[dest] = item(BONE, '', [], n);
+    b.inventory.slots[src] = n < st.count ? item(BONE, '', [], st.count - n) : { network_id: 0 };
+    return { ok: true, count: n };
   };
   return log;
 }
@@ -149,6 +179,8 @@ function fakeServer(b, { orders, storage = 3, payout = '(₹149.76K)', collectSl
   const r4 = await sp.round(b, { item: 'bone', pos: { x: 5, y: 6, z: 7 } });
   assert.ok(r4.ok && r4.stacks === 2, JSON.stringify(r4));                 // 100 needed -> 2 stacks, third stays for the next order
   assert.ok(lg.includes('put 1->1') && !lg.includes('put 2->2'), lg.join(','));
+  const bones = () => b.inventory.slots.filter((x) => x.network_id === BONE).reduce((n, x) => n + x.count, 0);
+  assert.strictEqual(bones(), 92, `exactly 100 went in, 92 stay (28 of stack 2 + stack 3): ${lg.join(',')} ${JSON.stringify(b.inventory.slots.filter((x) => x.network_id === BONE).map((x) => x.count))}`);
   lg = fakeServer(b, { orders: list, payout: '(₹0)' });
   const r5 = await sp.round(b, { item: 'bone', pos: { x: 5, y: 6, z: 7 } });
   assert.ok(!r5.ok && r5.step === 'confirm' && /NAHI/.test(r5.error), JSON.stringify(r5));
@@ -156,13 +188,29 @@ function fakeServer(b, { orders, storage = 3, payout = '(₹149.76K)', collectSl
   lg = fakeServer(b, { orders: list, collectSlot: 51 });                   // decoy SELL button (slot 49) also says "collect your loot", comes first
   const r6 = await sp.round(b, { item: 'bone', pos: { x: 5, y: 6, z: 7 } });
   assert.ok(!lg.includes('storage:49') && lg.includes('storage:51') && r6.ok, `never clicked the sell button: ${lg.join(',')} ${JSON.stringify(r6)}`);
+  lg = fakeServer(b, { orders: list, payout: '(₹0)' });
+  await sp.round(b, { item: 'bone', pos: { x: 5, y: 6, z: 7 } });
+  assert.ok(lg.includes('server reopened deliver') && lg.filter((l) => l.startsWith('take')).length === 3 && bones() === 192 && !b.openContainer, `₹0: loot taken back, all closed: ${lg.join(',')}`);
   ok('fail-safes: min price, Sell/Drop/XP buttons never clicked (player names exempt), never more than the order needs, ₹0 payout = no confirm');
+
+  // ── stuck Deliver loop (the "11 GUIs and nothing happens" bug): order takes less than what went in ──
+  lg = fakeServer(b, { orders: [order('tiny', '100 Bone', '70', '0/100')], realLeft: 90 });
+  const r9 = await sp.round(b, { item: 'bone', pos: { x: 5, y: 6, z: 7 } });
+  assert.ok(r9.ok && r9.delivered.count === 90, JSON.stringify(r9));
+  assert.ok(lg.includes('take 0->0') && !b.openContainer, `leftover taken back, GUI really closed: ${lg.join(',')}`);
+  assert.strictEqual(bones(), 192 - 90, 'only the 90 the order took are gone; the 10 it refused are back in the inventory');
+  lg = fakeServer(b, { orders: list });
+  b._held = [item(BONE, '', [], 24)]; b._order = list[0];
+  const s9 = []; for (let k = 0; k < 45; k++) s9.push({ network_id: 0 }); s9[15] = b._held[0]; for (let k = 45; k < 54; k++) s9.push(item(-649, ' ')); s9[49] = item(537, 'ᴅᴇʟɪᴠᴇʀ', ['Click to deliver the items placed above']);
+  b.openContainer = { windowId: 'stuck', slots: s9 };
+  assert.ok(await sp.closeAll(b) && !b.openContainer && bones() === 24, `closeAll gets out of the loop: ${lg.join(',')}`);
+  ok('stuck Deliver screen: leftover loot taken back to the inventory, then every GUI really closes (live bug on BattlePie)');
 
   // ── never gives up: GUI slow -> re-click; never opens -> fail, close all, restart; runner never stops ──
   lg = fakeServer(b, { orders: list, lag: { ignore: 2 } });
   const r7 = await sp.round(b, { item: 'bone', pos: { x: 5, y: 6, z: 7 } });
   assert.ok(r7.ok, JSON.stringify(r7));
-  assert.deepStrictEqual(lg.slice(0, 3), ['rclick 5', 'rclick 5', 'rclick 5'], 'right-clicked again while the GUI did not open');
+  assert.strictEqual(lg.filter((l) => l === 'rclick 5').length, 3, `right-clicked again while the spawner GUI did not open: ${lg.join(',')}`);
   lg = fakeServer(b, { orders: list, lag: { ignore: Infinity } });
   const t0 = Date.now();
   const r8 = await sp.round(b, { item: 'bone', pos: { x: 5, y: 6, z: 7 } });
@@ -172,13 +220,13 @@ function fakeServer(b, { orders, storage = 3, payout = '(₹149.76K)', collectSl
   const lag = { ignore: Infinity };
   fakeServer(b, { orders: list, lag });
   let refreshed = 0;
-  b.refresh = async () => { refreshed++; b.openContainer = null; return {}; };
+  const realClose = b.closeContainer; b.closeContainer = async () => { if (b.openContainer) refreshed++; return realClose(); };
   const said = [];
   const runner = sp.createRunner({ getBot: () => b, canStart: () => true, say: (_s, level, title) => said.push(`${level} ${title}`), getCfg: () => ({ item: 'bone', pos: { x: 5, y: 6, z: 7 } }), savePos: () => {} });
   runner.start('bot1');
   await until(() => runner.status('bot1').fails >= 6, 15000);
   assert.ok(runner.isRunning('bot1'), 'still running after 6 failed rounds (old code stopped at 5)');
-  assert.ok(refreshed >= 6, 'every fail closes all GUIs (refresh)');
+  assert.ok(refreshed >= 6, `every fail closes all GUIs: ${refreshed}`);
   assert.strictEqual(said.filter((t) => /restart/.test(t)).length, 1, `log not spammed: ${said}`);
   lag.ignore = 0;                                                          // server answers again
   await until(() => runner.status('bot1').ok >= 1, 15000);

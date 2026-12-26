@@ -358,13 +358,13 @@ function sendUseItemOnBlock(bot, { pos, face, clickPos, eye }) {
  * Open GUI me player-inventory slot `src` ka poora stack GUI ke khali slot `dest` me rakho (shift-click jaisa; /macro putinv).
  * Never throws. Response ack na aaye to ok:true, acked:false (click ki tarah - bheja ja chuka).
  */
-async function putInvSlot(bot, src, dest) {
+async function putInvSlot(bot, src, dest, max) {
   if (!bot.connected) return { ok: false, error: 'Not connected' };
   if (!bot.getOpenContainer?.()) return { ok: false, error: 'No GUI is currently open' };
   const item = (bot.inventory?.slots || [])[src];
   if (isEmptySlot(item)) return { ok: false, error: `inventory slot ${src} is empty` };
   const label = itemDisplayName(item) || itemName(item);
-  const count = countOf(item);
+  const count = max > 0 ? Math.min(countOf(item), Math.floor(max)) : countOf(item);   // max = stack ka sirf utna hissa (baaki inventory me)
   try {
     const reqId = await bot.sendItemStackRequest([{
       type_id: 'place',
