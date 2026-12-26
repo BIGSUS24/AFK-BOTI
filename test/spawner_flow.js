@@ -9,7 +9,7 @@ const { EventEmitter } = require('events');
 
 const DIR = path.join(os.tmpdir(), `bsb-spawner-${process.pid}`);
 process.env.AUTH_DIR = DIR; process.env.DISCORD_TOKEN = 'x';
-Object.assign(process.env, { SPAWNER_GAP_MS: '50', SPAWNER_GUI_MS: '800', SPAWNER_PUT_MS: '0', SPAWNER_SETTLE_MS: '0' });
+Object.assign(process.env, { SPAWNER_GAP_MS: '50', SPAWNER_GUI_MS: '800', SPAWNER_PUT_MS: '0', SPAWNER_SETTLE_MS: '0', SPAWNER_OPEN_WAIT_MS: '1000', SPAWNER_RECLICK_MS: '200' });
 fs.mkdirSync(DIR, { recursive: true });
 fs.writeFileSync(path.join(DIR, 'sessions.json'), JSON.stringify({
   logChannelId: 'LOG', guiLog: { channelId: null, enabled: true, seasons: {} },
@@ -51,7 +51,7 @@ const order = (who, what, price, del, nid = 418) => item(nid, `§a${who}'s Order
 const BONE = 418; const BONE_BLOCK = 216;
 
 /** Fake BattlePie: right-click -> spawner GUI -> storage -> collect -> /orders -> deliver -> confirm. Records every click. */
-function fakeServer(b, { orders, storage = 3, payout = '(₹149.76K)', collectSlot = 49 }) {
+function fakeServer(b, { orders, storage = 3, payout = '(₹149.76K)', collectSlot = 49, lag = { ignore: 0 } }) {
   const log = [];
   let screen = null;
   const pane = item(-649, ' ');
@@ -61,7 +61,7 @@ function fakeServer(b, { orders, storage = 3, payout = '(₹149.76K)', collectSl
   b.getOpenContainer = () => b.openContainer;
   b.closeContainer = async () => { log.push('close'); b.openContainer = null; screen = null; };
   b.send = (t) => { log.push(t); if (t.startsWith('/orders')) { const s = blank(54); orders.forEach((o, k) => { s[k] = o; }); s[50] = item(-617, 'sᴇᴀʀᴄʜ', ['Click to search']); open('orders', s); } };
-  sc.runAction = async (_bot, cfg) => { log.push(`rclick ${cfg.x ?? 'aim'}`); const s = blank(27); s[11] = item(54, 'SPAWNER STORAGE', ['58K Bone']); s[13] = item(-967, '170 SKELETON SPAWNERS', ['● Click to sell items and collect xp']); s[15] = item(519, 'COLLECT XP'); open('spawner', s); return cfg.x === undefined ? { ok: true, target: { x: 1, y: 2, z: 3 } } : { ok: true }; };
+  sc.runAction = async (_bot, cfg) => { log.push(`rclick ${cfg.x ?? 'aim'}`); if (lag.ignore > 0) { lag.ignore--; return { ok: true }; } const s = blank(27); s[11] = item(54, 'SPAWNER STORAGE', ['58K Bone']); s[13] = item(-967, '170 SKELETON SPAWNERS', ['● Click to sell items and collect xp']); s[15] = item(519, 'COLLECT XP'); open('spawner', s); return cfg.x === undefined ? { ok: true, target: { x: 1, y: 2, z: 3 } } : { ok: true }; };
   gui.clickSlotOnce = async (_bot, slot) => {
     const it = b.openContainer.slots[slot];
     log.push(`${screen}:${slot}`);
@@ -157,6 +157,35 @@ function fakeServer(b, { orders, storage = 3, payout = '(₹149.76K)', collectSl
   const r6 = await sp.round(b, { item: 'bone', pos: { x: 5, y: 6, z: 7 } });
   assert.ok(!lg.includes('storage:49') && lg.includes('storage:51') && r6.ok, `never clicked the sell button: ${lg.join(',')} ${JSON.stringify(r6)}`);
   ok('fail-safes: min price, Sell/Drop/XP buttons never clicked (player names exempt), never more than the order needs, ₹0 payout = no confirm');
+
+  // ── never gives up: GUI slow -> re-click; never opens -> fail, close all, restart; runner never stops ──
+  lg = fakeServer(b, { orders: list, lag: { ignore: 2 } });
+  const r7 = await sp.round(b, { item: 'bone', pos: { x: 5, y: 6, z: 7 } });
+  assert.ok(r7.ok, JSON.stringify(r7));
+  assert.deepStrictEqual(lg.slice(0, 3), ['rclick 5', 'rclick 5', 'rclick 5'], 'right-clicked again while the GUI did not open');
+  lg = fakeServer(b, { orders: list, lag: { ignore: Infinity } });
+  const t0 = Date.now();
+  const r8 = await sp.round(b, { item: 'bone', pos: { x: 5, y: 6, z: 7 } });
+  assert.ok(!r8.ok && r8.step === 'storage' && /1s me nahi khula/.test(r8.error), JSON.stringify(r8));
+  assert.ok(Date.now() - t0 >= 950 && lg.filter((l) => l === 'rclick 5').length >= 4, `waited the full time, kept clicking: ${lg.join(',')}`);
+
+  const lag = { ignore: Infinity };
+  fakeServer(b, { orders: list, lag });
+  let refreshed = 0;
+  b.refresh = async () => { refreshed++; b.openContainer = null; return {}; };
+  const said = [];
+  const runner = sp.createRunner({ getBot: () => b, canStart: () => true, say: (_s, level, title) => said.push(`${level} ${title}`), getCfg: () => ({ item: 'bone', pos: { x: 5, y: 6, z: 7 } }), savePos: () => {} });
+  runner.start('bot1');
+  await until(() => runner.status('bot1').fails >= 6, 15000);
+  assert.ok(runner.isRunning('bot1'), 'still running after 6 failed rounds (old code stopped at 5)');
+  assert.ok(refreshed >= 6, 'every fail closes all GUIs (refresh)');
+  assert.strictEqual(said.filter((t) => /restart/.test(t)).length, 1, `log not spammed: ${said}`);
+  lag.ignore = 0;                                                          // server answers again
+  await until(() => runner.status('bot1').ok >= 1, 15000);
+  assert.ok(said.some((t) => /wapas chalu/.test(t)) && runner.status('bot1').fails === 0, said.join(' | '));
+  runner.stop('bot1');
+  delete b.refresh;
+  ok('GUI slow = right-click again; never opens in time = fail, close all GUIs, restart from step 1; runner never stops, recovers by itself');
 
   // ── 3. Discord: /spawner on runs the loop, logs, saves; off stops ──
   mkChannel('C1'); mkChannel('LOG');
