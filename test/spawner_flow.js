@@ -230,6 +230,11 @@ function fakeServer(b, { orders, storage = 3, payout = '(₹149.76K)', collectSl
   const r12 = await sp.round(b, { item: 'bone', pos: { x: 5, y: 6, z: 7 } });
   assert.ok(!r12.ok && r12.step === 'deliver' && lg.filter((l) => l === 'deliver rejected').length === 3, `3 tries then fail: ${JSON.stringify(r12)}`);
   assert.ok(await sp.closeAll(b) && !b.openContainer && b.inventory.slots.filter((x) => x.network_id === BONE).length === 3, 'the runner\'s closeAll takes the loot back and closes');
+  fakeServer(b, { orders: list });
+  b.inventory.slots[30] = item(BONE, '§dMagic Arrow', ['Lobby item'], 1);   // same network_id, but a named kit / lobby item
+  const r13 = await sp.round(b, { item: 'bone', pos: { x: 5, y: 6, z: 7 } });
+  assert.ok(r13.ok && r13.stacks === 3 && b.inventory.slots[30].network_id === BONE, `named item with the loot's id is never delivered: ${JSON.stringify(r13)}`);
+  b.inventory.slots[30] = { network_id: 0 };
   ok('Deliver waits until the server says the cursor is empty; "error" = wait + retry (max 3), then restart');
 
   // ── never gives up: GUI slow -> re-click; never opens -> fail, close all, restart; runner never stops ──

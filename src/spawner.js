@@ -274,7 +274,9 @@ async function round(bot, cfg, hooks = {}) {
     const top = order ? null : bestOrder(bot.getOpenContainer()?.slots, item, 0);
     if (top) { await locked(close); return { ok: true, waiting: true, top, minPrice, pos: found }; }   // sab order min se sasta: becho mat, loot inventory/storage me rakho
     if (!order) { await locked(close); return fail(`**${item}** ka koi order nahi jisme abhi maal chahiye (price > 0)`); }
-    const loot = () => (bot.inventory?.slots || []).slice(0, 36).map((s, k) => (!gui.isEmptySlot(s) && Number(s.network_id) === order.nid ? k : -1)).filter((k) => k >= 0);
+    // Loot = order wala network_id + koi custom naam nahi (asli bone ka naam khali hota hai; lobby / kit items ka naam hota hai)
+    const isLoot = (it) => !gui.isEmptySlot(it) && Number(it.network_id) === order.nid && !norm(gui.itemDisplayName(it));
+    const loot = () => (bot.inventory?.slots || []).slice(0, 36).map((it, k) => (isLoot(it) ? k : -1)).filter((k) => k >= 0);
     if (!loot().length) { await locked(close); return { ok: true, empty: true, order, pos: found }; }
     e = await click(order.slot, 'order'); if (e) return e === 'cancelled' ? { cancelled: true } : fail(e);
 
@@ -291,10 +293,12 @@ async function round(bot, cfg, hooks = {}) {
       if (!oc) return fail('Deliver GUI beech me band ho gaya');
       const dest = (oc.slots || []).findIndex((s, k) => !used.has(k) && gui.isEmptySlot(s));
       if (dest < 0) break;                                                 // GUI full - baaki agle round
+      if (!isLoot(bot.inventory?.slots?.[src])) continue;                 // beech me inventory badal gaya (server restart -> lobby): galat item mat daalo
       used.add(dest);
       const had = gui.countOf(bot.inventory?.slots?.[src]);
       const r = await locked(() => gui.putInvSlot(bot, src, dest, Math.ceil(order.left - items)));   // aakhri stack ka sirf bacha hissa
       if (!r) return { cancelled: true };
+      if (r.acked === false) return fail('server ne put ka jawab nahi diya (kick / restart?) - round roka');
       if (r.ok) { put++; items += r.count || 0; if ((r.count || 0) >= had) sources.push(src); } else bad ||= r.error || 'fail';
       await sleep(T.put());
     }
